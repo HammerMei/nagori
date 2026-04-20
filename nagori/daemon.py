@@ -154,8 +154,13 @@ def _poll_project(project: Path) -> None:
             )
             mark_dead(project, pid)
 
-    # Process pending_summary queue
-    while True:
+    # Process pending_summary queue.
+    # Snapshot the count *before* processing so retried items re-queued during
+    # this cycle are not immediately picked up again — they wait until next poll.
+    from nagori.registry import read as _read_current
+
+    pending_count = len(_read_current(project).get("pending_summary", []))
+    for _ in range(pending_count):
         item = pop_pending(project)
         if item is None:
             break
@@ -242,12 +247,9 @@ def _summarize(project: Path, item: dict) -> None:
             move_to_failed(project, item)
         else:
             # Re-queue for next poll cycle
-            from nagori.registry import _registry_lock, _write_atomic, read
+            from nagori.registry import push_pending
 
-            with _registry_lock(project):
-                data = read(project)
-                data["pending_summary"].append(item)
-                _write_atomic(project, data)
+            push_pending(project, item)
 
 
 def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:

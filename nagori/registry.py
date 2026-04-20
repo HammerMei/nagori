@@ -256,6 +256,18 @@ def set_skip_capture(project: Path | str, cwd: Path | str, value: bool) -> str |
         return entry.get("session_id")
 
 
+def push_pending(project: Path | str, item: dict) -> None:
+    """
+    Re-queue an item back into pending_summary (for retry after failure).
+
+    Caller must have previously removed the item via pop_pending.
+    """
+    with _registry_lock(project):
+        data = read(project)
+        data["pending_summary"].append(item)
+        _write_atomic(project, data)
+
+
 def move_to_failed(project: Path | str, item: dict) -> None:
     """
     Move a failed pending_summary item to the dead-letter queue.
