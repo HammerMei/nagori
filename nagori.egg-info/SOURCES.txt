@@ -1,0 +1,15 @@
+pyproject.toml
+nagori/__init__.py
+nagori/cli.py
+nagori/daemon.py
+nagori/hook_inject.py
+nagori/hook_stop.py
+nagori/registry.py
+nagori.egg-info/PKG-INFO
+nagori.egg-info/SOURCES.txt
+nagori.egg-info/dependency_links.txt
+nagori.egg-info/entry_points.txt
+nagori.egg-info/top_level.txt
+tests/test_hook_inject.py
+tests/test_hook_stop.py
+tests/test_registry.py

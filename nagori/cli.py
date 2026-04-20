@@ -1,0 +1,219 @@
+"""
+nagori CLI — entry point for all nagori commands.
+
+Commands:
+  nagori skip-session --cwd <dir>     Mark current session as skip_capture
+  nagori capture-session --cwd <dir>  Re-enable capture for current session
+  nagori stop-hook                    Run Stop hook logic (reads JSON from stdin)
+  nagori inject-hook                  Run UserPromptSubmit hook (reads JSON from stdin)
+  nagori daemon                       Run the process monitor daemon
+  nagori status --cwd <dir>           Show active session info for a directory
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+def _find_project(cwd: Path | str) -> Path:
+    """
+    Walk up from cwd to find the project root (directory containing .claude/).
+    If not found, use cwd itself.
+    """
+    cwd = Path(cwd).resolve()
+    current = cwd
+    while True:
+        if (current / ".claude").exists():
+            return current
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return cwd
+
+
+def cmd_skip_session(args: argparse.Namespace) -> int:
+    from nagori.registry import set_skip_capture
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+    session_id = set_skip_capture(project, cwd, value=True)
+    if session_id is None:
+        print(
+            f"No active session found for {cwd}. "
+            "Is nagori watching this project?",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"skip_capture=true set for session {session_id}")
+    return 0
+
+
+def cmd_capture_session(args: argparse.Namespace) -> int:
+    from nagori.registry import set_skip_capture
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+    session_id = set_skip_capture(project, cwd, value=False)
+    if session_id is None:
+        print(
+            f"No active session found for {cwd}. "
+            "Is nagori watching this project?",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"skip_capture=false set for session {session_id} — auto-capture re-enabled")
+    return 0
+
+
+def cmd_stop_hook(args: argparse.Namespace) -> int:
+    from nagori.hook_stop import run_stop_hook
+
+    try:
+        payload = json.load(sys.stdin)
+    except json.JSONDecodeError as exc:
+        logger.error("Failed to parse stop hook stdin: %s", exc)
+        return 1
+    return run_stop_hook(payload)
+
+
+def cmd_inject_hook(args: argparse.Namespace) -> int:
+    from nagori.hook_inject import run_inject_hook
+
+    try:
+        payload = json.load(sys.stdin)
+    except json.JSONDecodeError as exc:
+        logger.error("Failed to parse inject hook stdin: %s", exc)
+        return 1
+    return run_inject_hook(payload)
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    from nagori.daemon import run_daemon
+
+    return run_daemon()
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from nagori.registry import read
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+    data = read(project)
+
+    cwd_str = str(cwd)
+    active = [
+        v
+        for v in data["active"].values()
+        if str(Path(v.get("project", "")).resolve()) == cwd_str
+    ]
+    pending = [
+        v
+        for v in data.get("pending_summary", [])
+        if str(Path(v.get("project", "")).resolve()) == cwd_str
+    ]
+
+    if not active and not pending:
+        print(f"No nagori sessions found for {cwd}")
+        return 0
+
+    if active:
+        print("Active sessions:")
+        for entry in active:
+            skip = " [skip_capture]" if entry.get("skip_capture") else ""
+            print(
+                f"  PID {entry['pid']}  session={entry['session_id']}"
+                f"  started={entry['started_at']}{skip}"
+            )
+    if pending:
+        print("Pending summary:")
+        for entry in pending:
+            print(
+                f"  session={entry['session_id']}  ended={entry.get('ended_at', '?')}"
+                f"  retries={entry.get('retry_count', 0)}"
+            )
+    return 0
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=os.environ.get("NAGORI_LOG_LEVEL", "WARNING"),
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="nagori",
+        description="Short-term memory for agent sessions",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # skip-session
+    p_skip = subparsers.add_parser(
+        "skip-session",
+        help="Mark the current session as skip_capture (no auto-capture on exit)",
+    )
+    p_skip.add_argument(
+        "--cwd",
+        default=".",
+        help="Project working directory (default: current dir)",
+    )
+    p_skip.set_defaults(func=cmd_skip_session)
+
+    # capture-session
+    p_capture = subparsers.add_parser(
+        "capture-session",
+        help="Re-enable auto-capture for the current session",
+    )
+    p_capture.add_argument(
+        "--cwd",
+        default=".",
+        help="Project working directory (default: current dir)",
+    )
+    p_capture.set_defaults(func=cmd_capture_session)
+
+    # stop-hook
+    p_stop = subparsers.add_parser(
+        "stop-hook",
+        help="Run Stop hook logic (reads JSON from stdin)",
+    )
+    p_stop.set_defaults(func=cmd_stop_hook)
+
+    # inject-hook
+    p_inject = subparsers.add_parser(
+        "inject-hook",
+        help="Run UserPromptSubmit hook (reads JSON from stdin)",
+    )
+    p_inject.set_defaults(func=cmd_inject_hook)
+
+    # daemon
+    p_daemon = subparsers.add_parser(
+        "daemon",
+        help="Run the process monitor daemon",
+    )
+    p_daemon.set_defaults(func=cmd_daemon)
+
+    # status
+    p_status = subparsers.add_parser(
+        "status",
+        help="Show active session info for a directory",
+    )
+    p_status.add_argument(
+        "--cwd",
+        default=".",
+        help="Project working directory (default: current dir)",
+    )
+    p_status.set_defaults(func=cmd_status)
+
+    args = parser.parse_args()
+    sys.exit(args.func(args))
+
+
+if __name__ == "__main__":
+    main()

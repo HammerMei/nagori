@@ -1,0 +1,153 @@
+"""
+Stop hook — registry updater.
+
+Called by the agent runtime after every agent response.
+Spec §4.2: lightweight, no LLM, just JSON writes.
+
+Expected stdin payload:
+{
+  "session_id": "abc-123",
+  "transcript_path": "/path/to/abc-123.jsonl",
+  "cwd": "/path/to/project",
+  "hook_event_name": "Stop"
+}
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+PROJECTS_INDEX = Path.home() / ".nagori" / "projects.json"
+
+
+def run_stop_hook(payload: dict) -> int:
+    """
+    Main Stop hook handler.
+
+    Returns 0 on success, non-zero on error.
+    The hook should not fail loudly (errors are logged only).
+    """
+    try:
+        session_id = payload.get("session_id", "")
+        transcript_path = payload.get("transcript_path", "")
+        cwd = payload.get("cwd", "")
+
+        if not session_id:
+            logger.warning("stop hook: missing session_id in payload")
+            return 0  # Don't fail — the hook runs after every response
+
+        project = _find_project(cwd or Path.cwd())
+
+        # Update registry entry for this PID
+        from nagori.registry import upsert_active
+
+        pid = os.getpid()
+        upsert_active(
+            project=project,
+            pid=pid,
+            session_id=session_id,
+            transcript_path=transcript_path,
+            tool="claude-code",
+            cwd=cwd or str(project),
+        )
+
+        # Maintain global projects index for daemon discovery
+        _update_projects_index(project)
+
+        logger.debug(
+            "stop hook: registered pid=%d session=%s project=%s",
+            pid,
+            session_id,
+            project,
+        )
+        return 0
+
+    except Exception as exc:  # noqa: BLE001
+        # Stop hook must never crash the agent — log and return 0
+        logger.error("stop hook error: %s", exc, exc_info=True)
+        return 0
+
+
+def _find_project(cwd: str | Path) -> Path:
+    """Walk up from cwd to find the project root (.claude/ directory)."""
+    cwd = Path(cwd).resolve()
+    current = cwd
+    while True:
+        if (current / ".claude").exists():
+            return current
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return cwd
+
+
+def _update_projects_index(project: Path) -> None:
+    """
+    Atomically append project to ~/.nagori/projects.json (deduped).
+
+    Spec §4.3: Stop hook maintains global index for daemon discovery.
+    """
+    import fcntl
+    import tempfile
+    import time
+
+    PROJECTS_INDEX.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = PROJECTS_INDEX.parent / "projects.lock"
+
+    project_str = str(project)
+
+    deadline = time.monotonic() + 1.0
+    with open(lock_path, "a") as lf:
+        while True:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    logger.warning("projects.json lock timeout — skipping index update")
+                    return
+                time.sleep(0.02)
+
+        try:
+            # Read existing
+            try:
+                existing = json.loads(PROJECTS_INDEX.read_text())
+                if not isinstance(existing, list):
+                    existing = []
+            except (FileNotFoundError, json.JSONDecodeError):
+                existing = []
+
+            if project_str in existing:
+                return  # Already indexed — nothing to write
+
+            existing.append(project_str)
+            # Remove entries for non-existent directories
+            existing = [p for p in existing if Path(p).exists()]
+
+            # Atomic write
+            fd, tmp = tempfile.mkstemp(
+                dir=PROJECTS_INDEX.parent,
+                prefix=".projects-",
+                suffix=".tmp",
+            )
+            try:
+                import os
+
+                with os.fdopen(fd, "w") as f:
+                    json.dump(existing, f, indent=2)
+                    f.write("\n")
+                os.rename(tmp, PROJECTS_INDEX)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)

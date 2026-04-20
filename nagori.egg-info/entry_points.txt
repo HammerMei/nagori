@@ -1,0 +1,2 @@
+[console_scripts]
+nagori = nagori.cli:main

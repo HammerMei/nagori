@@ -1,0 +1,201 @@
+"""
+Tests for nagori.registry — flock, atomic write, PID-keyed operations.
+"""
+
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from nagori.registry import (
+    _empty_registry,
+    lock_path,
+    mark_dead,
+    move_to_failed,
+    pop_pending,
+    read,
+    registry_path,
+    set_skip_capture,
+    upsert_active,
+)
+
+
+@pytest.fixture()
+def project(tmp_path: Path) -> Path:
+    """A temporary project directory with .claude/."""
+    (tmp_path / ".claude").mkdir()
+    return tmp_path
+
+
+class TestRead:
+    def test_empty_when_missing(self, project: Path) -> None:
+        data = read(project)
+        assert data == {"active": {}, "pending_summary": []}
+
+    def test_reads_existing(self, project: Path) -> None:
+        rpath = registry_path(project)
+        rpath.parent.mkdir(parents=True, exist_ok=True)
+        rpath.write_text(json.dumps({"active": {"1": {}}, "pending_summary": []}))
+        data = read(project)
+        assert "1" in data["active"]
+
+    def test_handles_malformed_json(self, project: Path) -> None:
+        rpath = registry_path(project)
+        rpath.parent.mkdir(parents=True, exist_ok=True)
+        rpath.write_text("not-json{{{")
+        data = read(project)
+        assert data == {"active": {}, "pending_summary": []}
+
+
+class TestUpsertActive:
+    def test_creates_new_entry(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        data = read(project)
+        assert "1000" in data["active"]
+        entry = data["active"]["1000"]
+        assert entry["session_id"] == "s1"
+        assert entry["pid"] == 1000
+        assert entry["skip_capture"] is False
+
+    def test_updates_last_seen_for_same_session(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        time.sleep(0.01)
+        first = read(project)["active"]["1000"]["last_seen"]
+
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        second = read(project)["active"]["1000"]["last_seen"]
+        # last_seen should be updated (or same if within same second)
+        assert second >= first
+
+    def test_moves_old_session_to_pending_on_id_change(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        upsert_active(project, pid=1000, session_id="s2", transcript_path="/t/s2.jsonl")
+
+        data = read(project)
+        # Old session should be in pending_summary
+        assert any(e["session_id"] == "s1" for e in data["pending_summary"])
+        # New session in active
+        assert data["active"]["1000"]["session_id"] == "s2"
+
+    def test_pid_key_stored_as_string(self, project: Path) -> None:
+        upsert_active(project, pid=12345, session_id="s1", transcript_path="/t/s1.jsonl")
+        data = read(project)
+        assert "12345" in data["active"]
+        assert 12345 not in data["active"]
+
+
+class TestMarkDead:
+    def test_moves_to_pending(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        result = mark_dead(project, 1000)
+        assert result is True
+
+        data = read(project)
+        assert "1000" not in data["active"]
+        assert any(e["session_id"] == "s1" for e in data["pending_summary"])
+
+    def test_skip_capture_removes_without_queuing(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        # Manually set skip_capture in registry
+        from nagori.registry import _registry_lock, _write_atomic
+
+        with _registry_lock(project):
+            data = read(project)
+            data["active"]["1000"]["skip_capture"] = True
+            _write_atomic(project, data)
+
+        mark_dead(project, 1000)
+        data = read(project)
+        assert "1000" not in data["active"]
+        assert not any(e["session_id"] == "s1" for e in data["pending_summary"])
+
+    def test_returns_false_for_missing_pid(self, project: Path) -> None:
+        result = mark_dead(project, 9999)
+        assert result is False
+
+
+class TestPopPending:
+    def test_dequeues_in_order(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        upsert_active(project, pid=1001, session_id="s2", transcript_path="/t/s2.jsonl")
+        mark_dead(project, 1000)
+        mark_dead(project, 1001)
+
+        first = pop_pending(project)
+        second = pop_pending(project)
+        third = pop_pending(project)
+
+        assert first["session_id"] == "s1"
+        assert second["session_id"] == "s2"
+        assert third is None
+
+    def test_returns_none_when_empty(self, project: Path) -> None:
+        assert pop_pending(project) is None
+
+
+class TestSetSkipCapture:
+    def test_sets_true(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        # set_skip_capture looks up by cwd; project IS the cwd
+        session_id = set_skip_capture(project, project, value=True)
+        assert session_id == "s1"
+        data = read(project)
+        assert data["active"]["1000"]["skip_capture"] is True
+
+    def test_sets_false(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        set_skip_capture(project, project, value=True)
+        session_id = set_skip_capture(project, project, value=False)
+        assert session_id == "s1"
+        data = read(project)
+        assert data["active"]["1000"]["skip_capture"] is False
+
+    def test_returns_none_when_no_entry(self, project: Path) -> None:
+        result = set_skip_capture(project, project, value=True)
+        assert result is None
+
+
+class TestMoveToFailed:
+    def test_appends_to_dlq(self, project: Path) -> None:
+        item = {"session_id": "s1", "retry_count": 3}
+        move_to_failed(project, item)
+
+        data = read(project)
+        assert data.get("pending_summary_failed")
+        assert data["pending_summary_failed"][0]["session_id"] == "s1"
+
+
+class TestConcurrency:
+    def test_concurrent_upserts_no_corruption(self, project: Path) -> None:
+        """Multiple threads writing simultaneously should not corrupt registry."""
+        errors: list[Exception] = []
+
+        def writer(pid: int) -> None:
+            try:
+                for _ in range(10):
+                    upsert_active(
+                        project,
+                        pid=pid,
+                        session_id=f"s{pid}",
+                        transcript_path=f"/t/s{pid}.jsonl",
+                    )
+                    time.sleep(0.001)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"Concurrent write errors: {errors}"
+        data = read(project)
+        assert "active" in data
+        assert "pending_summary" in data
+        # Should be able to parse without error
+        for entry in data["active"].values():
+            assert "session_id" in entry

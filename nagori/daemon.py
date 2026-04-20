@@ -1,0 +1,347 @@
+"""
+Process monitor daemon — Spec §4.3.
+
+Single global process that:
+  1. Polls all known project registries every 30 seconds
+  2. Detects dead Claude Code / OpenCode sessions (kill -0 + name check)
+  3. Triggers summarization for dead sessions via resume-based LLM call
+  4. Maintains singleton via ~/.nagori/daemon.pid
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+DAEMON_PID_FILE = Path.home() / ".nagori" / "daemon.pid"
+PROJECTS_INDEX = Path.home() / ".nagori" / "projects.json"
+
+POLL_INTERVAL_S = 30
+MAX_RETRIES = 3
+
+# --- NAGORI_PROMPT (embedded inline per spec §4.3 — because --bare skips CLAUDE.md) ---
+
+NAGORI_PROMPT = """\
+Write a handoff summary and save it to .claude/context/SHORT_TERM.md.
+Use EXACTLY this format (fill in the bracketed sections):
+
+# Nagori — Short-Term Memory
+**Session:** {session_id} | **Ended:** {ended_at} | **Type:** auto | **Label:** <3-5 word description of what this session was about>
+
+---
+
+## Recent Conversation
+<3-5 bullets of key decisions, findings, or context from the most recent work>
+
+---
+
+## Tools Used
+<key tool invocations, one per line, e.g. "[Edit] src/auth/callback.ts">
+
+---
+
+## Git Changes
+<output of: git -C {project_dir} diff HEAD --stat>
+
+---
+
+## Next Steps
+<what needs to happen next to continue this work; be specific>
+
+Be concise. Focus on what a future agent needs to resume — not what is already done.
+"""
+
+
+def run_daemon() -> int:
+    """Main daemon entry point."""
+    _ensure_singleton()
+    _write_pid_file()
+
+    logger.info("nagori daemon started (pid=%d)", os.getpid())
+
+    try:
+        _daemon_loop()
+    except KeyboardInterrupt:
+        logger.info("nagori daemon interrupted")
+    finally:
+        _remove_pid_file()
+
+    return 0
+
+
+# --- Singleton ---------------------------------------------------------------
+
+
+def _ensure_singleton() -> None:
+    """Exit if another daemon is already running."""
+    DAEMON_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if DAEMON_PID_FILE.exists():
+        try:
+            existing_pid = int(DAEMON_PID_FILE.read_text().strip())
+            os.kill(existing_pid, 0)  # raises if process not alive
+            logger.info(
+                "nagori daemon already running (pid=%d) — exiting", existing_pid
+            )
+            sys.exit(0)
+        except (ProcessLookupError, ValueError):
+            # Stale PID file — proceed
+            pass
+
+
+def _write_pid_file() -> None:
+    DAEMON_PID_FILE.write_text(str(os.getpid()))
+
+
+def _remove_pid_file() -> None:
+    DAEMON_PID_FILE.unlink(missing_ok=True)
+
+
+# --- Main loop ---------------------------------------------------------------
+
+
+def _daemon_loop() -> None:
+    while True:
+        try:
+            _poll_all_projects()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("daemon poll error: %s", exc, exc_info=True)
+        time.sleep(POLL_INTERVAL_S)
+
+
+def _poll_all_projects() -> None:
+    projects = _load_projects_index()
+    for project_str in projects:
+        project = Path(project_str)
+        if not project.exists():
+            logger.debug("project gone: %s", project)
+            continue
+        try:
+            _poll_project(project)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("poll error for %s: %s", project, exc, exc_info=True)
+
+
+def _load_projects_index() -> list[str]:
+    try:
+        data = json.loads(PROJECTS_INDEX.read_text())
+        return data if isinstance(data, list) else []
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+
+def _poll_project(project: Path) -> None:
+    from nagori.registry import mark_dead, pop_pending, read
+
+    data = read(project)
+
+    # Detect dead sessions in active map
+    for pid_str, entry in list(data["active"].items()):
+        pid = int(pid_str)
+        if _is_dead(pid, entry.get("tool", "claude-code")):
+            logger.info(
+                "session dead: pid=%d session=%s project=%s",
+                pid,
+                entry.get("session_id"),
+                project,
+            )
+            mark_dead(project, pid)
+
+    # Process pending_summary queue
+    while True:
+        item = pop_pending(project)
+        if item is None:
+            break
+        _summarize(project, item)
+
+
+def _is_dead(pid: int, tool: str) -> bool:
+    """
+    Returns True if the process is gone or doesn't match the expected tool.
+
+    Spec §4.3: kill -0 + name check to guard against PID reuse.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        # Process exists but we can't signal it — treat as alive
+        return False
+
+    # Process is alive — verify it's actually the right tool
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        cmd = result.stdout.strip().lower()
+        tool_lower = tool.lower()
+        # Match by binary name: "claude" or "opencode"
+        binary = "opencode" if "opencode" in tool_lower else "claude"
+        if binary not in cmd:
+            logger.info(
+                "PID %d reused by different process ('%s') — treating as dead",
+                pid,
+                cmd[:60],
+            )
+            return True
+    except (subprocess.TimeoutExpired, OSError):
+        pass  # Can't verify name — assume alive to be safe
+
+    return False
+
+
+# --- Summarization -----------------------------------------------------------
+
+
+def _summarize(project: Path, item: dict) -> None:
+    """
+    Summarize a dead session via the LLM resume pattern (Spec §4.3).
+
+    Retries up to MAX_RETRIES times.  On final failure, moves to DLQ.
+    """
+    from nagori.registry import move_to_failed
+
+    retry_count = item.get("retry_count", 0)
+    session_id = item.get("session_id", "unknown")
+    tool = item.get("tool", "claude-code")
+    ended_at = item.get("ended_at", "unknown")
+
+    prompt = NAGORI_PROMPT.format(
+        session_id=session_id,
+        ended_at=ended_at,
+        project_dir=str(project),
+    )
+
+    try:
+        if tool == "claude-code":
+            _summarize_claude_code(project, item, prompt)
+        elif tool == "opencode":
+            _summarize_opencode(project, item, prompt)
+        else:
+            logger.warning("unknown tool '%s' — skipping summarization", tool)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("summarization failed (attempt %d): %s", retry_count + 1, exc)
+        retry_count += 1
+        item["retry_count"] = retry_count
+
+        if retry_count >= MAX_RETRIES:
+            logger.error(
+                "session %s exceeded max retries — moving to DLQ", session_id
+            )
+            move_to_failed(project, item)
+        else:
+            # Re-queue for next poll cycle
+            from nagori.registry import _registry_lock, _write_atomic, read
+
+            with _registry_lock(project):
+                data = read(project)
+                data["pending_summary"].append(item)
+                _write_atomic(project, data)
+
+
+def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
+    """Resume the Claude Code session and ask it to write SHORT_TERM.md."""
+    session_id = item["session_id"]
+
+    cmd = [
+        "claude",
+        "--resume", session_id,
+        "--print", prompt,
+        "--bare",
+        "--permission-mode", "bypassPermissions",
+        "--no-session-persistence",
+        "--model", "haiku",
+        "--max-budget-usd", "0.30",
+    ]
+
+    logger.info("summarizing claude-code session %s", session_id)
+    result = subprocess.run(
+        cmd,
+        cwd=str(project),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"claude --resume failed (exit {result.returncode}): {result.stderr[:200]}"
+        )
+
+    logger.info("summarization complete for session %s", session_id)
+
+
+def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
+    """Resume the OpenCode session and ask it to write SHORT_TERM.md."""
+    session_id = item["session_id"]
+
+    # For OpenCode: if no session_id stored, look up from SQLite
+    if not session_id or session_id == "unknown":
+        session_id = _lookup_opencode_session(str(project))
+        if not session_id:
+            raise RuntimeError(f"Could not find OpenCode session for {project}")
+
+    cmd = [
+        "opencode",
+        "run",
+        "--session", session_id,
+        prompt,
+    ]
+
+    logger.info("summarizing opencode session %s", session_id)
+    result = subprocess.run(
+        cmd,
+        cwd=str(project),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"opencode run failed (exit {result.returncode}): {result.stderr[:200]}"
+        )
+
+    logger.info("summarization complete for opencode session %s", session_id)
+
+
+def _lookup_opencode_session(project_dir: str) -> str | None:
+    """
+    Look up the most recent OpenCode session_id for a project directory.
+
+    Spec §4.4 / §4.3: SELECT id FROM session WHERE directory = ? ORDER BY time_updated DESC LIMIT 1
+    """
+    import sqlite3
+    import platform
+
+    if platform.system() == "Darwin":
+        db_path = Path.home() / "Library" / "Application Support" / "opencode" / "opencode.db"
+    else:
+        db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+    if not db_path.exists():
+        logger.warning("OpenCode SQLite not found at %s", db_path)
+        return None
+
+    try:
+        with sqlite3.connect(db_path, timeout=5) as conn:
+            cursor = conn.execute(
+                "SELECT id FROM session WHERE directory = ? ORDER BY time_updated DESC LIMIT 1",
+                (project_dir,),
+            )
+            row = cursor.fetchone()
+            return row[0] if row else None
+    except sqlite3.Error as exc:
+        logger.error("OpenCode SQLite lookup failed: %s", exc)
+        return None

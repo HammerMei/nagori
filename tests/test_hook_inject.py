@@ -1,0 +1,162 @@
+"""
+Tests for nagori.hook_inject.
+"""
+
+import json
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from nagori.hook_inject import (
+    _format_age,
+    _parse_ended_at,
+    _parse_label,
+    run_inject_hook,
+)
+
+# --- Unit tests for helper functions ---
+
+
+class TestParseEndedAt:
+    def test_parses_iso_with_z(self) -> None:
+        content = "**Session:** s1 | **Ended:** 2026-04-19T16:32:00Z | **Type:** auto"
+        dt = _parse_ended_at(content)
+        assert dt is not None
+        assert dt.year == 2026
+        assert dt.tzinfo is not None
+
+    def test_parses_iso_with_offset(self) -> None:
+        content = "**Ended:** 2026-04-19T16:32:00+00:00"
+        dt = _parse_ended_at(content)
+        assert dt is not None
+
+    def test_returns_none_when_missing(self) -> None:
+        content = "# Nagori — Short-Term Memory\nNo ended field here."
+        assert _parse_ended_at(content) is None
+
+    def test_returns_none_on_bad_format(self) -> None:
+        content = "**Ended:** not-a-date"
+        assert _parse_ended_at(content) is None
+
+
+class TestParseLabel:
+    def test_parses_label(self) -> None:
+        content = "**Session:** s1 | **Ended:** 2026-04-19T16:32:00Z | **Type:** auto | **Label:** auth refactor done"
+        label = _parse_label(content)
+        assert label == "auth refactor done"
+
+    def test_returns_fallback_when_missing(self) -> None:
+        content = "No label here"
+        assert _parse_label(content) == "handoff"
+
+
+class TestFormatAge:
+    def test_seconds(self) -> None:
+        assert _format_age(45) == "45s ago"
+
+    def test_minutes(self) -> None:
+        assert _format_age(90) == "1m ago"
+
+    def test_hours(self) -> None:
+        assert _format_age(7200) == "2h ago"
+
+    def test_days(self) -> None:
+        assert _format_age(172800) == "2d ago"
+
+
+# --- Integration tests ---
+
+
+@pytest.fixture()
+def project(tmp_path: Path) -> Path:
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "context").mkdir()
+    return tmp_path
+
+
+def _write_short_term(project: Path, ended_at: datetime, label: str = "test label") -> None:
+    ts = ended_at.isoformat(timespec="seconds").replace("+00:00", "Z")
+    content = f"""\
+# Nagori — Short-Term Memory
+**Session:** s1 | **Ended:** {ts} | **Type:** auto | **Label:** {label}
+
+---
+
+## Recent Conversation
+- Did some work
+
+## Next Steps
+- Continue
+"""
+    (project / ".claude" / "context" / "SHORT_TERM.md").write_text(content)
+
+
+class TestRunInjectHook:
+    def _payload(self, project: Path) -> dict:
+        return {"cwd": str(project), "hook_event_name": "UserPromptSubmit", "session_id": "s1"}
+
+    def test_no_output_when_no_file(self, project: Path, capsys) -> None:
+        result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == ""
+
+    def test_notice_mode_fresh_file(self, project: Path, capsys) -> None:
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        # Default mode is "notice"
+        result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() != ""
+
+        output = json.loads(captured.out)
+        assert "system" in output
+        assert "auth refactor done" in output["system"]
+        assert "nagori load" in output["system"]
+
+    def test_full_mode_injects_entire_file(self, project: Path, capsys) -> None:
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        with mock.patch(
+            "nagori.hook_inject._load_config",
+            return_value={"auto_inject_mode": "full"},
+        ):
+            result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        output = json.loads(captured.out)
+        assert "# Nagori — Short-Term Memory" in output["system"]
+
+    def test_off_mode_no_output(self, project: Path, capsys) -> None:
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now)
+
+        with mock.patch(
+            "nagori.hook_inject._load_config",
+            return_value={"auto_inject_mode": "off"},
+        ):
+            result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == ""
+
+    def test_stale_file_no_output(self, project: Path, capsys) -> None:
+        stale_time = datetime.now(timezone.utc) - timedelta(days=2)
+        _write_short_term(project, stale_time)
+
+        result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == ""
+
+    def test_returns_zero_on_exception(self, project: Path, capsys) -> None:
+        with mock.patch(
+            "nagori.hook_inject._find_project", side_effect=RuntimeError("boom")
+        ):
+            result = run_inject_hook(self._payload(project))
+        assert result == 0

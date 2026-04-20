@@ -1,0 +1,308 @@
+"""
+Session registry — read/write with flock + atomic write.
+
+Spec §4.1: registry.json is project-scoped, gitignored, PID-keyed.
+All mutations go through this module to guarantee:
+  - Atomic writes (tmpfile + os.rename)
+  - Advisory locking (flock LOCK_EX on registry.lock)
+  - PID keys stored as strings (JSON keys are always strings)
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# How long to wait for the lock before giving up (seconds).
+LOCK_TIMEOUT_S = 1.0
+# Max time allowed to hold the lock (seconds). Enforced by caller discipline.
+LOCK_MAX_HOLD_S = 0.5
+
+# --- Paths -------------------------------------------------------------------
+
+
+def registry_dir(project: Path | str) -> Path:
+    """Return the .claude/context/ dir for a project."""
+    return Path(project) / ".claude" / "context"
+
+
+def registry_path(project: Path | str) -> Path:
+    return registry_dir(project) / "registry.json"
+
+
+def lock_path(project: Path | str) -> Path:
+    return registry_dir(project) / "registry.lock"
+
+
+# --- Locking -----------------------------------------------------------------
+
+
+@contextmanager
+def _registry_lock(project: Path | str):
+    """
+    Acquire an exclusive flock on registry.lock.
+
+    Raises TimeoutError if the lock is not acquired within LOCK_TIMEOUT_S.
+    The lock file is created if absent; never deleted.
+    """
+    lpath = lock_path(project)
+    lpath.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(lpath, "a") as lf:
+        deadline = time.monotonic() + LOCK_TIMEOUT_S
+        while True:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        "registry lock timeout after %.1fs — skipping write",
+                        LOCK_TIMEOUT_S,
+                    )
+                    raise TimeoutError(
+                        f"Could not acquire registry lock within {LOCK_TIMEOUT_S}s"
+                    )
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+# --- Read / Write ------------------------------------------------------------
+
+
+def _empty_registry() -> dict:
+    return {"active": {}, "pending_summary": []}
+
+
+def read(project: Path | str) -> dict:
+    """
+    Read registry.json.  Returns an empty registry dict if the file
+    doesn't exist or is malformed.
+
+    Read-only — no lock needed (reads are atomic via os.rename on writes).
+    """
+    rpath = registry_path(project)
+    try:
+        text = rpath.read_text()
+        data = json.loads(text)
+        # Ensure required keys exist.
+        data.setdefault("active", {})
+        data.setdefault("pending_summary", [])
+        return data
+    except FileNotFoundError:
+        return _empty_registry()
+    except json.JSONDecodeError as exc:
+        logger.warning("registry.json malformed (%s) — starting fresh", exc)
+        return _empty_registry()
+
+
+def _write_atomic(project: Path | str, data: dict) -> None:
+    """
+    Write registry data atomically via tmpfile + os.rename.
+
+    Caller MUST hold the flock before calling this.
+    """
+    rdir = registry_dir(project)
+    rdir.mkdir(parents=True, exist_ok=True)
+    rpath = registry_path(project)
+
+    fd, tmp = tempfile.mkstemp(dir=rdir, prefix=".registry-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.rename(tmp, rpath)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# --- High-level operations ---------------------------------------------------
+
+
+def upsert_active(
+    project: Path | str,
+    pid: int,
+    session_id: str,
+    transcript_path: str,
+    tool: str = "claude-code",
+    cwd: Path | str | None = None,
+) -> None:
+    """
+    Update the active entry for a PID (Stop hook call).
+
+    - If no entry exists: create one with started_at = now
+    - If session_id matches existing: update last_seen only
+    - If session_id changed: move old entry to pending_summary, create new entry
+
+    Spec §4.2 logic.
+    """
+    key = str(pid)
+    now = _now_iso()
+
+    with _registry_lock(project):
+        data = read(project)
+        existing = data["active"].get(key)
+
+        # Resolve the effective cwd: explicit arg > fallback to project dir
+        effective_cwd = str(Path(cwd).resolve()) if cwd else str(Path(project).resolve())
+
+        if existing is None:
+            # New session — just register it
+            data["active"][key] = _new_entry(
+                pid, session_id, transcript_path, tool, now, effective_cwd
+            )
+        elif existing["session_id"] == session_id:
+            # Same session — heartbeat only
+            existing["last_seen"] = now
+        else:
+            # Session changed (e.g. /clear created a new session_id)
+            old = data["active"].pop(key)
+            old["ended_at"] = now
+            data["pending_summary"].append(_to_pending(old))
+            data["active"][key] = _new_entry(
+                pid, session_id, transcript_path, tool, now, effective_cwd
+            )
+
+        _write_atomic(project, data)
+
+
+def mark_dead(project: Path | str, pid: int) -> bool:
+    """
+    Called by the daemon when it detects PID is gone.
+
+    Moves active[pid] → pending_summary (unless skip_capture is set).
+    Returns True if an entry was moved, False if no entry found.
+    """
+    key = str(pid)
+    now = _now_iso()
+
+    with _registry_lock(project):
+        data = read(project)
+        entry = data["active"].get(key)
+        if entry is None:
+            return False
+
+        data["active"].pop(key)
+
+        if entry.get("skip_capture"):
+            logger.info("skip_capture=true for session %s — not queuing", entry.get("session_id"))
+        else:
+            entry["ended_at"] = now
+            data["pending_summary"].append(_to_pending(entry))
+
+        _write_atomic(project, data)
+    return True
+
+
+def pop_pending(project: Path | str) -> dict | None:
+    """
+    Atomically dequeue one item from pending_summary.
+
+    Returns the item, or None if queue is empty.
+    """
+    with _registry_lock(project):
+        data = read(project)
+        if not data["pending_summary"]:
+            return None
+        item = data["pending_summary"].pop(0)
+        _write_atomic(project, data)
+    return item
+
+
+def set_skip_capture(project: Path | str, cwd: Path | str, value: bool) -> str | None:
+    """
+    Set skip_capture flag on the active entry for the given cwd.
+
+    Finds the most recently registered active entry whose project matches cwd.
+    Returns the session_id of the affected entry, or None if no entry found.
+
+    Used by `nagori skip-session --cwd` and `nagori capture-session --cwd`.
+    """
+    cwd_str = str(Path(cwd).resolve())
+
+    with _registry_lock(project):
+        data = read(project)
+        # Find all active entries for this cwd
+        matches = [
+            (k, v)
+            for k, v in data["active"].items()
+            if str(Path(v.get("project", "")).resolve()) == cwd_str
+        ]
+        if not matches:
+            return None
+
+        # Most recently registered = highest started_at (fallback to key order)
+        matches.sort(key=lambda kv: kv[1].get("started_at", ""), reverse=True)
+        key, entry = matches[0]
+        entry["skip_capture"] = value
+        _write_atomic(project, data)
+        return entry.get("session_id")
+
+
+def move_to_failed(project: Path | str, item: dict) -> None:
+    """
+    Move a failed pending_summary item to the dead-letter queue.
+
+    Appends to pending_summary_failed (does not remove from pending_summary —
+    the caller is responsible for having already popped the item).
+    """
+    with _registry_lock(project):
+        data = read(project)
+        data.setdefault("pending_summary_failed", [])
+        data["pending_summary_failed"].append(item)
+        _write_atomic(project, data)
+
+
+# --- Helpers -----------------------------------------------------------------
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _new_entry(
+    pid: int,
+    session_id: str,
+    transcript_path: str,
+    tool: str,
+    now: str,
+    project_dir: str = "",
+) -> dict[str, Any]:
+    return {
+        "pid": pid,
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "project": project_dir or str(Path.cwd()),
+        "tool": tool,
+        "started_at": now,
+        "last_seen": now,
+        "skip_capture": False,
+    }
+
+
+def _to_pending(entry: dict) -> dict:
+    return {
+        "session_id": entry["session_id"],
+        "transcript_path": entry.get("transcript_path", ""),
+        "project": entry.get("project", ""),
+        "tool": entry.get("tool", "claude-code"),
+        "ended_at": entry.get("ended_at", _now_iso()),
+        "retry_count": 0,
+    }
