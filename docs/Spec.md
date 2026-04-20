@@ -196,7 +196,9 @@ daemon removes it from the index.
   2. If `kill -0` succeeds, verify the process is actually Claude Code:
      `ps -p <pid> -o command= | grep -qi 'claude'`
      If the name doesn't match, the PID was recycled by the OS → treat as dead
-  3. If dead: move `active[pid]` → `pending_summary`, remove from `active`
+  3. If dead:
+     - If `active[pid].skip_capture == true`: remove from `active`, done (no summary)
+     - Otherwise: move `active[pid]` → `pending_summary`, remove from `active`
 
   > **Why the name check:** macOS recycles PIDs aggressively. A new process can occupy
   > the same PID within seconds of the original dying. `kill -0` alone would report the
@@ -206,35 +208,42 @@ daemon removes it from the index.
 - **Failure policy:** If summarization fails, increment `retry_count`. After 3 retries,
   move to `pending_summary_failed` (dead-letter queue). Log the error and stop retrying.
 
-**Summarization strategy by tool:**
+**Summarization strategy — unified resume pattern:**
+
+Both tools use the same approach: resume the session by ID and ask the LLM to write
+the summary. The LLM has the full conversation history and writes directly — no
+transcript parsing, no storage format dependency, always ⭐⭐⭐ quality.
 
 *Claude Code:*
-- If `ANTHROPIC_API_KEY` available: LLM summarizes the JSONL transcript (⭐⭐⭐)
-- Otherwise: template extraction from JSONL (⭐⭐, see §4.5)
+```bash
+claude \
+  --resume <session_id> \
+  --print "Please write a handoff summary to .claude/context/SHORT_TERM.md following the nagori format." \
+  --bare \
+  --permission-mode bypassPermissions \
+  --no-session-persistence \
+  --model claude-haiku-4-5 \
+  --max-budget-usd 0.30
+```
+- `--bare`: skips hooks — prevents the nagori Stop hook from recursively firing
+- `--no-session-persistence`: the summary request is not saved to session history
+- `--model haiku`: cheap and fast; summary tasks don't need frontier model quality
+- `--max-budget-usd 0.30`: hard cost cap; if exceeded, falls back to template extraction (§4.5)
 
 *OpenCode:*
-- Resume the session via `opencode run --session <id>` and ask the LLM to write the
-  summary directly. The LLM has the full conversation history loaded from SQLite — no
-  transcript parsing required. Quality is always ⭐⭐⭐ regardless of API key.
+```bash
+opencode run \
+  --session <session_id> \
+  "Please write a handoff summary to .claude/context/SHORT_TERM.md following the nagori format."
+```
 
-  ```bash
-  opencode run --session <session_id> \
-    "Please write a handoff summary to .claude/context/SHORT_TERM.md \
-     following the nagori format. Summarize what was worked on, \
-     recent decisions, and what comes next."
-  ```
+Session ID lookup (both tools use SQLite for OpenCode; Claude Code uses the registry):
+- **Claude Code**: session_id is in `registry.json` (recorded by Stop hook) — no SQLite needed
+- **OpenCode**: query SQLite: `SELECT id FROM session WHERE directory = '<cwd>' ORDER BY time_updated DESC LIMIT 1`
 
-  Session ID is retrieved from SQLite before (or after) the process exits:
-  ```sql
-  SELECT id FROM session
-  WHERE directory = '<project_cwd>'
-  ORDER BY time_updated DESC
-  LIMIT 1;
-  ```
-
-  This approach bypasses all transcript extraction complexity. If the session was
-  deleted from SQLite (unlikely), the entry is skipped — the user would have
-  lost the context regardless.
+If the session no longer exists (JSONL deleted for Claude Code, SQLite row deleted for OpenCode),
+the entry is removed from `pending_summary` with a warning log. The user would have lost the
+context regardless.
 
 **Why daemon over cron:**
 - Daemon loads API key at startup — no env-inheritance issues
@@ -373,6 +382,44 @@ A timestamped copy is also saved to archive (see §4.8).
 
 Multiple on-demand captures within the same session are supported. Each creates its own archive entry; `SHORT_TERM.md` reflects the latest.
 
+### 4.7.1 Skip Capture (One-Off Sessions)
+
+Some sessions are intentional one-offs — a quick investigation, a throwaway experiment —
+where the user knows upfront they will never need to resume. Auto-capture for these
+sessions wastes resources and pollutes the archive.
+
+**Trigger:**
+```
+"skip handoff"  /  "no handoff"  /  `/nagori skip`
+```
+
+**What happens:**
+1. The agent sets `skip_capture = true` on the current session entry in `registry.json`
+2. The agent confirms: *"Got it — this session won't be captured. Session: abc-123."*
+3. When the process dies, the daemon sees `skip_capture = true` → removes the entry
+   from `active` without moving it to `pending_summary`. No summarization, no archive entry.
+
+**Re-enabling:**
+If the user changes their mind mid-session:
+```
+"resume handoff"  /  `/nagori capture`
+```
+The agent sets `skip_capture = false`. Auto-capture resumes normally.
+
+**Interaction with on-demand capture:**
+`/nagori skip` only suppresses *auto-capture* (daemon-triggered). The user can still
+run `/handoff` manually at any point — that always works regardless of the skip flag.
+
+**Registry entry when skip is set:**
+```json
+{
+  "pid": 38291,
+  "session_id": "abc-123",
+  "skip_capture": true,
+  ...
+}
+```
+
 ### 4.8 Archive
 
 Historical snapshots of completed sessions and checkpoints.
@@ -466,22 +513,24 @@ picks exactly the session they want to resume.
 | Trigger | Executed By | LLM Cost | Quality |
 |---|---|---|---|
 | User says "save handoff" / `/handoff` | Agent writes directly | Zero | ⭐⭐⭐ |
-| `/clear` or `/new` within session | Stop hook detects session change → daemon summarizes | One call (if API key available) | ⭐⭐⭐ / ⭐⭐ |
-| Session ends (process death) | Daemon detects via `kill -0` → summarizes | One call (if API key available) | ⭐⭐⭐ / ⭐⭐ |
-| Next session starts | UserPromptSubmit hook injects SHORT_TERM.md (if fresh) | Zero | Uses previous capture |
+| `/clear` or `/new` within session | Stop hook detects session change → daemon resumes + summarizes | One call (`haiku` recommended) | ⭐⭐⭐ |
+| Session ends (process death) | Daemon detects via `kill -0` → resumes session + summarizes | One call (`haiku` recommended) | ⭐⭐⭐ |
+| User says `/nagori skip` | Agent sets `skip_capture = true` in registry | Zero | — (no capture) |
+| Next session starts | UserPromptSubmit hook injects SHORT_TERM.md notice (if fresh) | Zero | Uses previous capture |
 
 ### OpenCode (Phase 1 — full support)
 
 | Trigger | Executed By | LLM Cost | Quality |
 |---|---|---|---|
 | User says "save handoff" / `/handoff` | Agent writes directly | Zero | ⭐⭐⭐ |
-| Session ends (process death) | Daemon detects via `kill -0` → `opencode run --session <id>` → LLM writes | One call (OpenCode's configured model) | ⭐⭐⭐ |
-| Next session starts | `experimental.chat.system.transform` plugin injects SHORT_TERM.md | Zero | Uses previous capture |
+| Session ends (process death) | Daemon: `kill -0` → SQLite lookup → `opencode run --session <id>` | One call (OpenCode's model) | ⭐⭐⭐ |
+| User says `/nagori skip` | Agent sets `skip_capture = true` in registry | Zero | — (no capture) |
+| Next session starts | `experimental.chat.system.transform` plugin injects notice | Zero | Uses previous capture |
 
-> **Why OpenCode auto-capture is simpler than Claude Code:** OpenCode sessions are
-> resumable by ID via `opencode run --session`. The LLM reads its own history from
-> SQLite and writes the summary directly — no transcript extraction, no template parsing,
-> no API key requirement beyond what OpenCode already has.
+> Both tools use the same "resume session → LLM writes summary" pattern. Claude Code uses
+> `claude --resume <id> --print --bare --no-session-persistence --model haiku --max-budget-usd 0.30`.
+> OpenCode uses `opencode run --session <id>`. Quality is always ⭐⭐⭐ with zero
+> dependency on internal storage format.
 
 ---
 
