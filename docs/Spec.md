@@ -173,6 +173,8 @@ No special handling needed. Session resume is transparent to nagori.
 
 A long-running background process. Started once by `setup.py install`, managed by `launchd` (macOS) or `systemd` (Linux).
 
+**Singleton enforcement:** The daemon writes `~/.nagori/daemon.pid` on startup and removes it on clean exit. Before starting, it checks whether a process with the existing PID is still running (`kill -0`) — if so, it exits immediately (already running). This prevents duplicate daemons if `launchd`/`systemd` restarts the service while a previous instance is still alive.
+
 **Project discovery:**
 The daemon is a single global process. Since `registry.json` is project-scoped,
 the daemon needs to know which projects to poll. The Stop hook maintains a global
@@ -440,14 +442,22 @@ sessions wastes resources and pollutes the archive.
 **What happens:**
 1. The agent shells out to the nagori CLI:
    ```bash
-   nagori skip-session --pid $$
+   nagori skip-session --cwd .
    ```
-   The CLI acquires the `registry.lock` flock, updates the entry atomically (tmpfile +
-   `os.rename`), then releases the lock. The agent never touches `registry.json` directly.
+   The CLI finds the active registry entry for the current working directory (scans
+   `active` map for a matching `project_dir`), acquires `registry.lock` flock, updates the
+   entry atomically (tmpfile + `os.rename`), then releases the lock. The agent never touches
+   `registry.json` directly.
 2. The agent confirms: *"Got it — this session won't be captured. Session: abc-123."*
 3. When the process dies, the daemon sees `skip_capture = true` → removes the entry
    from `active` without moving it to `pending_summary`. No summarization, no archive entry.
 
+> **Why `--cwd`, not `--pid $$`:** When a skill shells out to bash, `$$` is the subshell's
+> PID — not the Claude Code process PID. The agent cannot access its own process PID.
+> `--cwd .` is unambiguous: there is typically one active session per project directory.
+> In the rare case of multiple concurrent sessions in the same directory, the most recently
+> registered entry is affected (documented limitation).
+>
 > **Why CLI, not direct write:** The agent writing `registry.json` directly would bypass the
 > `registry.lock` flock protocol defined in §4.1, risking torn writes. All registry mutations
 > must go through the nagori CLI.
@@ -459,7 +469,7 @@ If the user changes their mind mid-session:
 ```
 The agent shells out to:
 ```bash
-nagori capture-session --pid $$
+nagori capture-session --cwd .
 ```
 The CLI acquires flock, sets `skip_capture = false`, writes atomically. Auto-capture resumes
 normally.
