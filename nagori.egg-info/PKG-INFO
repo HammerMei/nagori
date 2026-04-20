@@ -1,6 +1,0 @@
-Metadata-Version: 2.4
-Name: nagori
-Version: 0.1.0
-Summary: Short-term memory for agent sessions
-License: MIT
-Requires-Python: >=3.9
