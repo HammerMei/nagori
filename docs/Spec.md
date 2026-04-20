@@ -225,7 +225,7 @@ Path is provided directly via `transcript_path` in the Stop hook stdin. No deriv
 
 Each line is a JSON event. Relevant types: `user`, `assistant`.
 
-#### OpenCode (SQLite) — Phase 2
+#### OpenCode (SQLite) — Phase 2 auto-capture only
 
 ```
 ~/Library/Application Support/opencode/opencode.db  (macOS)
@@ -233,7 +233,10 @@ Each line is a JSON event. Relevant types: `user`, `assistant`.
 ```
 
 Query via `sqlite3` CLI or HTTP API (`GET /session/:id/message`).
-Hook wiring is deferred until OpenCode's hook event API stabilizes (see §9).
+
+Phase 1 OpenCode support uses on-demand handoff only — the agent writes `SHORT_TERM.md`
+directly, so no SQLite access is needed in Phase 1. The SQLite reader is needed only
+for Phase 2 auto-capture (see §9).
 
 ### 4.5 Context Extraction
 
@@ -363,15 +366,38 @@ Historical snapshots of completed sessions and checkpoints.
 - Auto (session end): `<ISO-timestamp>-<session-id-short>.md`
 - On-demand with label: `<ISO-timestamp>-<session-id-short>-<label>.md`
 
-### 4.9 Context Injection (UserPromptSubmit Hook)
+### 4.9 Context Injection
 
-At the start of every new session, tamago's `UserPromptSubmit` hook checks for `SHORT_TERM.md`:
+#### Injection modes
+
+The default injection mode is `"notice"` — a lightweight one-liner instead of the full
+file. This is the right default because:
+
+- **Multi-session workflows:** When multiple sessions run concurrently, SHORT_TERM.md
+  reflects only the *last completed session*. Blindly injecting it into a new session
+  could load the wrong context (e.g., starting a new auth session that gets injected with
+  UI session context). The notice mode informs without assuming.
+- **Unrelated new sessions:** Users who start a session for a different task don't want
+  stale context from the last session filling their context window.
+
+The three modes (configured via `auto_inject_mode`):
+
+| Mode | Behavior |
+|---|---|
+| `"notice"` | **Default.** Injects one line: `📌 Handoff available: <label> (<age>). Run 'nagori load' to resume, or 'nagori list' for recent sessions.` |
+| `"full"` | Injects entire SHORT_TERM.md content. Good for single sequential session workflows. |
+| `"off"` | No injection. User loads context entirely manually. |
+
+#### Hook logic (all modes)
 
 ```
 SHORT_TERM.md exists?
   → parse **Ended:** field from header
   → age = now - ended_at
-  → age < 24h? inject content into agent context
+  → age >= ttl? → skip (stale, no injection)
+  → mode == "notice"? → inject one-line notice
+  → mode == "full"?   → inject full file content
+  → mode == "off"?    → skip
 ```
 
 **Why parse `Ended:` instead of filesystem mtime:**
@@ -381,20 +407,43 @@ and be injected as "recent" when it isn't. The `**Ended:** 2026-04-19 16:32 UTC`
 field is written by nagori at generation time and is reliable regardless of how the
 file arrived on disk.
 
-Age threshold (default 24h) is configurable via `short_term_ttl_hours`. Beyond that
-threshold, `SHORT_TERM.md` is considered stale and not injected automatically (the agent
-can still load it manually with a `/handoff` or by reading the file directly).
+#### `nagori list` and `nagori load`
+
+For explicit context loading, two commands are available (as a skill and/or CLI):
+
+**`nagori list`** — shows recent sessions from archive with summaries:
+```
+[1] 2026-04-19 16:32  abc-123  auth-refactor   — Edit src/auth/callback.ts (+35 lines)
+[2] 2026-04-19 14:10  def-456  ui-redesign     — Edit src/components/Nav.tsx (+120 lines)
+[3] 2026-04-18 09:00  xyz-789  api-cleanup     — Bash: npm test
+```
+
+**`nagori load [n|session-id|label]`** — reads the specified archive entry into context.
+If no argument is given, loads SHORT_TERM.md (latest). The agent confirms what was loaded.
+
+This workflow works regardless of how many concurrent sessions were running — the user
+picks exactly the session they want to resume.
 
 ---
 
 ## 5. Trigger Summary
+
+### Claude Code (Phase 1 — full support)
 
 | Trigger | Executed By | LLM Cost | Quality |
 |---|---|---|---|
 | User says "save handoff" / `/handoff` | Agent writes directly | Zero | ⭐⭐⭐ |
 | `/clear` or `/new` within session | Stop hook detects session change → daemon summarizes | One call (if API key available) | ⭐⭐⭐ / ⭐⭐ |
 | Session ends (process death) | Daemon detects via `kill -0` → summarizes | One call (if API key available) | ⭐⭐⭐ / ⭐⭐ |
-| Next session starts (fallback) | UserPromptSubmit hook injects existing SHORT_TERM.md | Zero | Uses previous capture |
+| Next session starts | UserPromptSubmit hook injects SHORT_TERM.md (if fresh) | Zero | Uses previous capture |
+
+### OpenCode (Phase 1 — on-demand + injection only)
+
+| Trigger | Executed By | LLM Cost | Quality |
+|---|---|---|---|
+| User says "save handoff" / `/handoff` | Agent writes directly | Zero | ⭐⭐⭐ |
+| Next session starts | `experimental.chat.system.transform` plugin injects SHORT_TERM.md | Zero | Uses previous capture |
+| Session ends (auto) | ❌ Phase 2 only | — | — |
 
 ---
 
@@ -449,15 +498,58 @@ No additional infrastructure needed. Machine A writes SHORT_TERM.md → git push
 
 ## 9. Supported Tools
 
-| Tool | Session Storage | Stop Hook Data |
-|---|---|---|
-| Claude Code | `~/.claude/projects/*/*.jsonl` | `session_id` + `transcript_path` via stdin JSON |
-| OpenCode | `opencode.db` (SQLite) | Phase 2 — hook event format TBD |
+| Tool | Session Storage | Phase 1 | Phase 2 |
+|---|---|---|---|
+| Claude Code | `~/.claude/projects/*/*.jsonl` | Full (on-demand + auto-capture + injection) | — |
+| OpenCode | `opencode.db` (SQLite) | On-demand handoff + context injection | Auto-capture via SSE daemon |
 
 Additional tools can be supported by implementing the `SessionReader` interface.
 
-OpenCode support is deferred to Phase 2. The SQLite reader and hook wiring will be
-specified separately once OpenCode's hook API stabilizes.
+### OpenCode — Phase 1 Scope
+
+Phase 1 delivers two of the three nagori capabilities for OpenCode:
+
+**On-demand handoff (§4.7):** Works identically to Claude Code. The agent writes
+`SHORT_TERM.md` directly when the user says "save handoff" / `/handoff`. No hooks,
+no SQLite access, no daemon needed. The agent is the LLM and is already in context —
+quality is highest.
+
+**Context injection:** OpenCode's plugin API exposes
+`experimental.chat.system.transform`, which fires before every LLM call and can push
+content into the system prompt array:
+
+```typescript
+// .opencode/plugins/nagori.ts
+export default async () => ({
+  "experimental.chat.system.transform": async (_input, output) => {
+    const f = ".claude/context/SHORT_TERM.md"
+    if (await fs.exists(f)) {
+      const age = Date.now() - (await fs.stat(f)).mtime
+      if (age < short_term_ttl_ms) {
+        const content = await fs.readFile(f, "utf8")
+        // Parse **Ended:** field to check age (not mtime — see §4.9)
+        output.system.push(content)
+      }
+    }
+  }
+})
+```
+
+> ⚠️ `experimental.chat.system.transform` carries the `experimental.` prefix —
+> it may change without a semver bump. Nagori will pin to confirmed working versions.
+
+**What's deferred to Phase 2:** Auto-capture on session end. This requires an SSE
+daemon subscribing to `GET /event`, watching for `Bus.InstanceDisposed`, then querying
+`GET /session/:id/message` against the running server before it shuts down.
+The complexity and timing sensitivity make it a Phase 2 item.
+
+**Phase 1 user workflow for OpenCode:**
+```
+Work in OpenCode session...
+→ Before ending: say "save handoff"
+→ Agent writes SHORT_TERM.md
+→ Next session: context auto-injected via plugin
+```
 
 ---
 
@@ -512,10 +604,14 @@ No configuration required from the user. Nagori is active immediately after inst
 {
   "short_term_ttl_hours": 24,
   "conversation_turns": 30,
+  "auto_inject_mode": "notice",
   "per_machine_short_term": false,
   "exclude_patterns": ["MY_SECRET_PREFIX_.*"]
 }
 ```
+
+`auto_inject_mode` controls how SHORT_TERM.md is surfaced at session start (see §4.9):
+`"notice"` (default) / `"full"` (inject entire file) / `"off"` (disable).
 
 `per_machine_short_term: true` writes `SHORT_TERM-<hostname>.md` instead of `SHORT_TERM.md`,
 eliminating cross-machine write conflicts at the cost of requiring the user to specify which
