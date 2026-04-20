@@ -218,24 +218,63 @@ transcript parsing, no storage format dependency, always ⭐⭐⭐ quality.
 ```bash
 claude \
   --resume <session_id> \
-  --print "Please write a handoff summary to .claude/context/SHORT_TERM.md following the nagori format." \
+  --print "<NAGORI_PROMPT>" \
   --bare \
   --permission-mode bypassPermissions \
   --no-session-persistence \
   --model claude-haiku-4-5 \
   --max-budget-usd 0.30
 ```
-- `--bare`: skips hooks — prevents the nagori Stop hook from recursively firing
-- `--no-session-persistence`: the summary request is not saved to session history
-- `--model haiku`: cheap and fast; summary tasks don't need frontier model quality
-- `--max-budget-usd 0.30`: hard cost cap; if exceeded, falls back to template extraction (§4.5)
+- `--bare`: skips hooks (prevents recursive Stop hook) and skips CLAUDE.md/memory loading
+- `--no-session-persistence`: summary request not written to session history
+- `--model haiku`: cheap and fast; summary doesn't need frontier quality
+- `--max-budget-usd 0.30`: hard cap; if exceeded, falls back to template extraction (§4.5)
+- Daemon must `cd <project_dir>` before invoking so JSONL path resolves correctly
 
 *OpenCode:*
 ```bash
-opencode run \
-  --session <session_id> \
-  "Please write a handoff summary to .claude/context/SHORT_TERM.md following the nagori format."
+opencode run --session <session_id> "<NAGORI_PROMPT>"
 ```
+
+**`<NAGORI_PROMPT>` — the full format template must be embedded inline:**
+
+Because `--bare` skips CLAUDE.md discovery and neither tool auto-loads nagori config,
+the resumed LLM has no knowledge of the expected output format. The prompt must carry
+the full template:
+
+```
+Write a handoff summary and save it to .claude/context/SHORT_TERM.md.
+Use EXACTLY this format (fill in the bracketed sections):
+
+# Nagori — Short-Term Memory
+**Session:** <session_id> | **Ended:** <current UTC time, ISO-8601> | **Type:** auto | **Label:** <3-5 word description of what this session was about>
+
+---
+
+## Recent Conversation
+<3-5 bullets of key decisions, findings, or context from the most recent work>
+
+---
+
+## Tools Used
+<key tool invocations, one per line, e.g. "[Edit] src/auth/callback.ts">
+
+---
+
+## Git Changes
+<output of: git -C <project_dir> diff HEAD --stat>
+
+---
+
+## Next Steps
+<what needs to happen next to continue this work; be specific>
+
+Be concise. Focus on what a future agent needs to resume — not what's already done.
+```
+
+The `**Label:**` field is used by `nagori list` and notice mode to identify sessions.
+For on-demand captures, the user can specify a label: `"save handoff: auth-refactor done"`.
+Auto-captures use the LLM-generated label from the prompt above.
 
 Session ID lookup (both tools use SQLite for OpenCode; Claude Code uses the registry):
 - **Claude Code**: session_id is in `registry.json` (recorded by Stop hook) — no SQLite needed
@@ -281,6 +320,11 @@ LIMIT 1;
 The `directory` column maps to the project working directory (cwd).
 
 ### 4.5 Context Extraction
+
+> **Fallback only for Claude Code.** The primary path is the resume-based LLM summarization
+> described in §4.3. Template extraction is invoked only when the `--max-budget-usd` cap is
+> exceeded or the `claude --resume` command fails entirely. For OpenCode, the `opencode run
+> --session` approach has no budget cap and no fallback path is defined in Phase 1.
 
 Extracts three categories from the session file. No LLM required.
 
@@ -394,17 +438,31 @@ sessions wastes resources and pollutes the archive.
 ```
 
 **What happens:**
-1. The agent sets `skip_capture = true` on the current session entry in `registry.json`
+1. The agent shells out to the nagori CLI:
+   ```bash
+   nagori skip-session --pid $$
+   ```
+   The CLI acquires the `registry.lock` flock, updates the entry atomically (tmpfile +
+   `os.rename`), then releases the lock. The agent never touches `registry.json` directly.
 2. The agent confirms: *"Got it — this session won't be captured. Session: abc-123."*
 3. When the process dies, the daemon sees `skip_capture = true` → removes the entry
    from `active` without moving it to `pending_summary`. No summarization, no archive entry.
+
+> **Why CLI, not direct write:** The agent writing `registry.json` directly would bypass the
+> `registry.lock` flock protocol defined in §4.1, risking torn writes. All registry mutations
+> must go through the nagori CLI.
 
 **Re-enabling:**
 If the user changes their mind mid-session:
 ```
 "resume handoff"  /  `/nagori capture`
 ```
-The agent sets `skip_capture = false`. Auto-capture resumes normally.
+The agent shells out to:
+```bash
+nagori capture-session --pid $$
+```
+The CLI acquires flock, sets `skip_capture = false`, writes atomically. Auto-capture resumes
+normally.
 
 **Interaction with on-demand capture:**
 `/nagori skip` only suppresses *auto-capture* (daemon-triggered). The user can still
