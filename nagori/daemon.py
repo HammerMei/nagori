@@ -30,11 +30,11 @@ MAX_RETRIES = 3
 # --- NAGORI_PROMPT (embedded inline per spec §4.3 — because --bare skips CLAUDE.md) ---
 
 NAGORI_PROMPT = """\
-Write a handoff summary and save it to .claude/context/SHORT_TERM.md.
-Use EXACTLY this format (fill in the bracketed sections):
+Output a handoff summary in the EXACT format below — nothing else, no preamble, no closing remarks.
+Your entire response will be saved verbatim as .claude/context/SHORT_TERM.md.
 
 # Nagori — Short-Term Memory
-**Session:** {session_id} | **Ended:** {ended_at} | **Type:** auto | **Label:** <3-5 word description of what this session was about>
+**Session:** {session_id} | **Ended:** {ended_at} | **Type:** auto | **Label:** <3-5 word description>
 
 ---
 
@@ -49,14 +49,14 @@ Use EXACTLY this format (fill in the bracketed sections):
 ---
 
 ## Git Changes
-<output of: git -C {project_dir} diff HEAD --stat>
+<output of: git -C {project_dir} diff HEAD --stat — if nothing, write "No uncommitted changes.">
 
 ---
 
 ## Next Steps
 <what needs to happen next to continue this work; be specific>
 
-Be concise. Focus on what a future agent needs to resume — not what is already done.
+Important: output ONLY the markdown above. Do not add any text before or after it.
 """
 
 
@@ -228,6 +228,9 @@ def _summarize(project: Path, item: dict) -> None:
         project_dir=str(project),
     )
 
+    from nagori.registry import mark_summarizing, unmark_summarizing
+
+    mark_summarizing(project, session_id)
     try:
         if tool == "claude-code":
             _summarize_claude_code(project, item, prompt)
@@ -235,6 +238,7 @@ def _summarize(project: Path, item: dict) -> None:
             _summarize_opencode(project, item, prompt)
         else:
             logger.warning("unknown tool '%s' — skipping summarization", tool)
+            return  # No retry for unknown tools
     except Exception as exc:  # noqa: BLE001
         logger.error("summarization failed (attempt %d): %s", retry_count + 1, exc)
         retry_count += 1
@@ -250,6 +254,9 @@ def _summarize(project: Path, item: dict) -> None:
             from nagori.registry import push_pending
 
             push_pending(project, item)
+    finally:
+        # Always unmark — whether success, failure, or DLQ
+        unmark_summarizing(project, session_id)
 
 
 def _get_claude_bin() -> str:
@@ -286,12 +293,14 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
         claude_bin,
         "--resume", session_id,
         "--print", prompt,
-        "--bare",
         "--permission-mode", "bypassPermissions",
         "--no-session-persistence",
         "--model", "haiku",
         "--max-budget-usd", "0.30",
     ]
+    # Note: --bare is NOT used here — it would block OAuth authentication.
+    # Recursion prevention: mark_summarizing() in the caller ensures the Stop
+    # hook skips re-registration while this session is being summarized.
 
     logger.info("summarizing claude-code session %s", session_id)
     result = subprocess.run(
@@ -307,7 +316,20 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
             f"claude --resume failed (exit {result.returncode}): {result.stderr[:200]}"
         )
 
-    logger.info("summarization complete for session %s", session_id)
+    # LLM outputs the SHORT_TERM.md content to stdout.
+    # The daemon writes it — avoids the .claude/ write-protection issue.
+    content = result.stdout.strip()
+    if not content:
+        raise RuntimeError("claude --resume produced empty output — no summary written")
+
+    short_term = project / ".claude" / "context" / "SHORT_TERM.md"
+    short_term.parent.mkdir(parents=True, exist_ok=True)
+    short_term.write_text(content + "\n")
+
+    # Also save timestamped archive copy
+    _archive_copy(project, session_id, content)
+
+    logger.info("summarization complete for session %s → %s", session_id, short_term)
 
 
 def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
@@ -342,6 +364,37 @@ def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
         )
 
     logger.info("summarization complete for opencode session %s", session_id)
+
+
+def _archive_copy(project: Path, session_id: str, content: str) -> None:
+    """
+    Save a timestamped archive copy of the summary.
+
+    Naming: <ISO-timestamp>-<session-id-short>.md
+    """
+    import re
+    from datetime import datetime, timezone
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M")
+    session_short = session_id[:8] if len(session_id) > 8 else session_id
+
+    # Extract label from content for richer filename (optional)
+    label = ""
+    match = re.search(r"\*\*Label:\*\*\s+([^\n|]+)", content)
+    if match:
+        raw = match.group(1).strip()
+        # Slugify: lowercase, keep alphanum and hyphens
+        label = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:30]
+
+    filename = f"{ts}-{session_short}"
+    if label:
+        filename += f"-{label}"
+    filename += ".md"
+
+    archive_dir = project / ".claude" / "context" / "archive" / "sessions"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    (archive_dir / filename).write_text(content + "\n")
+    logger.debug("archive copy saved: %s", filename)
 
 
 def _lookup_opencode_session(project_dir: str) -> str | None:

@@ -64,6 +64,7 @@ def install(project: Path | None = None) -> int:
     if project:
         steps += [
             ("context dir", lambda: _init_context_dir(project)),
+            ("skills", lambda: _install_skills(project)),
             ("gitignore", lambda: _update_gitignore(project, add=True)),
         ]
 
@@ -91,7 +92,10 @@ def uninstall(project: Path | None = None) -> int:
     ]
 
     if project:
-        steps.append(("gitignore", lambda: _update_gitignore(project, add=False)))
+        steps += [
+            ("skills", lambda: _uninstall_skills(project)),
+            ("gitignore", lambda: _update_gitignore(project, add=False)),
+        ]
 
     for name, step in steps:
         try:
@@ -306,6 +310,48 @@ def _uninstall_systemd() -> None:
         )
         unit_path.unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+
+
+def _install_skills(project: Path) -> None:
+    """
+    Symlink nagori skill directories into <project>/.claude/skills/.
+
+    Each skill dir (skills/handoff/, skills/nagori-skip/, etc.) is symlinked
+    individually so the agent can load it by name.
+    """
+    skills_src = Path(__file__).resolve().parent / "skills"
+    if not skills_src.is_dir():
+        return
+
+    skills_dst = project / ".claude" / "skills"
+    skills_dst.mkdir(parents=True, exist_ok=True)
+
+    for skill_dir in sorted(skills_src.iterdir()):
+        if not skill_dir.is_dir() or skill_dir.name.startswith("."):
+            continue
+        target = skills_dst / skill_dir.name
+        if target.is_symlink():
+            target.unlink()
+        elif target.exists():
+            continue  # Don't clobber non-symlink (user-managed skill)
+        target.symlink_to(skill_dir.resolve())
+        print(f"    → symlinked skill: {skill_dir.name}")
+
+
+def _uninstall_skills(project: Path) -> None:
+    """Remove nagori skill symlinks from <project>/.claude/skills/."""
+    skills_src = Path(__file__).resolve().parent / "skills"
+    skills_dst = project / ".claude" / "skills"
+
+    if not skills_dst.is_dir() or not skills_src.is_dir():
+        return
+
+    for skill_dir in skills_src.iterdir():
+        if not skill_dir.is_dir() or skill_dir.name.startswith("."):
+            continue
+        target = skills_dst / skill_dir.name
+        if target.is_symlink():
+            target.unlink()
 
 
 def _init_context_dir(project: Path) -> None:

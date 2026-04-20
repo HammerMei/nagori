@@ -221,13 +221,18 @@ transcript parsing, no storage format dependency, always ⭐⭐⭐ quality.
 claude \
   --resume <session_id> \
   --print "<NAGORI_PROMPT>" \
-  --bare \
   --permission-mode bypassPermissions \
   --no-session-persistence \
-  --model claude-haiku-4-5 \
+  --model haiku \
   --max-budget-usd 0.30
 ```
-- `--bare`: skips hooks (prevents recursive Stop hook) and skips CLAUDE.md/memory loading
+- `--bare` is **not used**: empirically verified to block OAuth authentication
+  ("Not logged in · Please run /login"). Users with Pro subscription use OAuth,
+  not ANTHROPIC_API_KEY; `--bare` makes the session unusable.
+- **Recursion prevention** (replaces `--bare` hook-skipping): before calling
+  `claude --resume`, the daemon marks the session_id in registry `summarizing[]`.
+  The Stop hook's `upsert_active` skips registration when session_id is in
+  `summarizing[]`. After the call (success or failure), daemon unmarks it.
 - `--no-session-persistence`: summary request not written to session history
 - `--model haiku`: cheap and fast; summary doesn't need frontier quality
 - `--max-budget-usd 0.30`: hard cap; if exceeded, falls back to template extraction (§4.5)
@@ -240,13 +245,14 @@ opencode run --session <session_id> "<NAGORI_PROMPT>"
 
 **`<NAGORI_PROMPT>` — the full format template must be embedded inline:**
 
-Because `--bare` skips CLAUDE.md discovery and neither tool auto-loads nagori config,
-the resumed LLM has no knowledge of the expected output format. The prompt must carry
-the full template:
+The resumed LLM has no knowledge of the expected output format. The prompt carries
+the full template. The LLM **outputs** the markdown to stdout; the daemon writes it to
+disk. This avoids the `.claude/` write-protection restriction (Claude Code blocks
+Write tool calls targeting its own config directory).
 
 ```
-Write a handoff summary and save it to .claude/context/SHORT_TERM.md.
-Use EXACTLY this format (fill in the bracketed sections):
+Output a handoff summary in the EXACT format below — nothing else, no preamble, no closing remarks.
+Your entire response will be saved verbatim as .claude/context/SHORT_TERM.md.
 
 # Nagori — Short-Term Memory
 **Session:** <session_id> | **Ended:** <current UTC time, ISO-8601> | **Type:** auto | **Label:** <3-5 word description of what this session was about>

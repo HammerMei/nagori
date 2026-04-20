@@ -14,11 +14,13 @@ from nagori.registry import (
     _empty_registry,
     lock_path,
     mark_dead,
+    mark_summarizing,
     move_to_failed,
     pop_pending,
     read,
     registry_path,
     set_skip_capture,
+    unmark_summarizing,
     upsert_active,
 )
 
@@ -33,7 +35,9 @@ def project(tmp_path: Path) -> Path:
 class TestRead:
     def test_empty_when_missing(self, project: Path) -> None:
         data = read(project)
-        assert data == {"active": {}, "pending_summary": []}
+        assert data["active"] == {}
+        assert data["pending_summary"] == []
+        assert data["summarizing"] == []
 
     def test_reads_existing(self, project: Path) -> None:
         rpath = registry_path(project)
@@ -47,7 +51,8 @@ class TestRead:
         rpath.parent.mkdir(parents=True, exist_ok=True)
         rpath.write_text("not-json{{{")
         data = read(project)
-        assert data == {"active": {}, "pending_summary": []}
+        assert data["active"] == {}
+        assert data["pending_summary"] == []
 
 
 class TestUpsertActive:
@@ -156,6 +161,30 @@ class TestSetSkipCapture:
     def test_returns_none_when_no_entry(self, project: Path) -> None:
         result = set_skip_capture(project, project, value=True)
         assert result is None
+
+
+class TestMarkSummarizing:
+    def test_prevents_upsert_while_summarizing(self, project: Path) -> None:
+        mark_summarizing(project, "s1")
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        data = read(project)
+        assert "1000" not in data["active"]
+
+    def test_allows_upsert_after_unmark(self, project: Path) -> None:
+        mark_summarizing(project, "s1")
+        unmark_summarizing(project, "s1")
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        data = read(project)
+        assert "1000" in data["active"]
+
+    def test_idempotent_mark(self, project: Path) -> None:
+        mark_summarizing(project, "s1")
+        mark_summarizing(project, "s1")
+        data = read(project)
+        assert data["summarizing"].count("s1") == 1
+
+    def test_unmark_nonexistent_is_noop(self, project: Path) -> None:
+        unmark_summarizing(project, "nonexistent")  # Should not raise
 
 
 class TestMoveToFailed:

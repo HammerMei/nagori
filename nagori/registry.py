@@ -84,7 +84,7 @@ def _registry_lock(project: Path | str):
 
 
 def _empty_registry() -> dict:
-    return {"active": {}, "pending_summary": []}
+    return {"active": {}, "pending_summary": [], "summarizing": []}
 
 
 def read(project: Path | str) -> dict:
@@ -162,6 +162,15 @@ def upsert_active(
 
         # Resolve the effective cwd: explicit arg > fallback to project dir
         effective_cwd = str(Path(cwd).resolve()) if cwd else str(Path(project).resolve())
+
+        # Skip registration if this session is currently being summarized by the daemon.
+        # This prevents the daemon's `claude --resume` call from triggering a new
+        # registry entry and causing a recursive summarization loop via the Stop hook.
+        if session_id in data.get("summarizing", []):
+            logger.debug(
+                "session %s is in summarizing state — skipping upsert", session_id
+            )
+            return
 
         if existing is None:
             # New session — just register it
@@ -254,6 +263,31 @@ def set_skip_capture(project: Path | str, cwd: Path | str, value: bool) -> str |
         entry["skip_capture"] = value
         _write_atomic(project, data)
         return entry.get("session_id")
+
+
+def mark_summarizing(project: Path | str, session_id: str) -> None:
+    """
+    Mark a session as currently being summarized by the daemon.
+
+    While a session is in this set, `upsert_active` will skip re-registration
+    for that session_id. This prevents the daemon's `claude --resume` call from
+    triggering a recursive summarization loop via the Stop hook.
+    """
+    with _registry_lock(project):
+        data = read(project)
+        data.setdefault("summarizing", [])
+        if session_id not in data["summarizing"]:
+            data["summarizing"].append(session_id)
+        _write_atomic(project, data)
+
+
+def unmark_summarizing(project: Path | str, session_id: str) -> None:
+    """Remove a session from the summarizing set (after success or DLQ)."""
+    with _registry_lock(project):
+        data = read(project)
+        data.setdefault("summarizing", [])
+        data["summarizing"] = [s for s in data["summarizing"] if s != session_id]
+        _write_atomic(project, data)
 
 
 def push_pending(project: Path | str, item: dict) -> None:
