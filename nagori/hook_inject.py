@@ -60,7 +60,9 @@ def run_inject_hook(payload: dict) -> int:
             return 0
 
         age_s = (datetime.now(timezone.utc) - ended_at).total_seconds()
-        ttl_s = config.get("short_term_ttl_s", DEFAULT_TTL_S)
+        # Config stores TTL as hours; convert to seconds.  Fallback: 24h.
+        ttl_hours = config.get("short_term_ttl_hours", DEFAULT_TTL_S / 3600)
+        ttl_s = ttl_hours * 3600
         if age_s > ttl_s:
             logger.debug(
                 "SHORT_TERM.md is stale (age=%.0fs > ttl=%.0fs) — skipping", age_s, ttl_s

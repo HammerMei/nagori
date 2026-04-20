@@ -178,19 +178,21 @@ def main() -> None:
     )
     p_capture.set_defaults(func=cmd_capture_session)
 
-    # stop-hook
-    p_stop = subparsers.add_parser(
-        "stop-hook",
-        help="Run Stop hook logic (reads JSON from stdin)",
-    )
-    p_stop.set_defaults(func=cmd_stop_hook)
+    # stop-hook (also aliased as update-registry per spec §11)
+    for cmd_name in ("stop-hook", "update-registry"):
+        p_stop = subparsers.add_parser(
+            cmd_name,
+            help="Run Stop hook logic (reads JSON from stdin)",
+        )
+        p_stop.set_defaults(func=cmd_stop_hook)
 
-    # inject-hook
-    p_inject = subparsers.add_parser(
-        "inject-hook",
-        help="Run UserPromptSubmit hook (reads JSON from stdin)",
-    )
-    p_inject.set_defaults(func=cmd_inject_hook)
+    # inject-hook (also aliased as inject-context per spec §11)
+    for cmd_name in ("inject-hook", "inject-context"):
+        p_inject = subparsers.add_parser(
+            cmd_name,
+            help="Run UserPromptSubmit hook (reads JSON from stdin)",
+        )
+        p_inject.set_defaults(func=cmd_inject_hook)
 
     # daemon
     p_daemon = subparsers.add_parser(
