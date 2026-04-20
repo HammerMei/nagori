@@ -128,16 +128,36 @@ def _ensure_nagori_home() -> None:
 
 def _write_default_config() -> None:
     config_path = NAGORI_HOME / "config.json"
+
+    # Always update claude_bin_path — it may have moved.
+    # Preserve other user settings if config already exists.
+    existing: dict = {}
     if config_path.exists():
-        return  # Don't overwrite user's config
+        try:
+            existing = json.loads(config_path.read_text())
+        except json.JSONDecodeError:
+            pass
+
+    claude_bin = _find_claude_bin()
     config = {
         "short_term_ttl_hours": 24,
         "conversation_turns": 30,
         "auto_inject_mode": "notice",
         "per_machine_short_term": False,
         "exclude_patterns": [],
+        **existing,
+        # Always refresh these machine-specific paths
+        "claude_bin_path": claude_bin,
+        "user_path": os.environ.get("PATH", ""),
     }
     config_path.write_text(json.dumps(config, indent=2) + "\n")
+
+
+def _find_claude_bin() -> str:
+    """Resolve the full path to the claude binary."""
+    import shutil
+    found = shutil.which("claude")
+    return found or "claude"
 
 
 def _add_hooks_to_settings() -> None:
@@ -378,6 +398,8 @@ def _find_nagori_bin() -> str:
 
 def _launchd_plist(nagori_bin: str) -> str:
     log_dir = NAGORI_HOME / "logs"
+    # Include user PATH so the daemon can resolve `claude`, `opencode`, etc.
+    user_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -405,6 +427,8 @@ def _launchd_plist(nagori_bin: str) -> str:
     <dict>
         <key>NAGORI_LOG_LEVEL</key>
         <string>INFO</string>
+        <key>PATH</key>
+        <string>{user_path}</string>
     </dict>
 </dict>
 </plist>

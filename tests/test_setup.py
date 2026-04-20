@@ -11,7 +11,7 @@ import pytest
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from setup import (
+from install import (
     NAGORI_HOOK_INJECT,
     NAGORI_HOOK_STOP,
     _add_hook,

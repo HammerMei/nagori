@@ -252,12 +252,38 @@ def _summarize(project: Path, item: dict) -> None:
             push_pending(project, item)
 
 
+def _get_claude_bin() -> str:
+    """
+    Resolve the claude binary path.
+
+    Priority:
+    1. ~/.nagori/config.json claude_bin_path (set at install time with full PATH)
+    2. shutil.which (works when daemon has correct PATH)
+    3. Fallback literal "claude" (will fail if not in PATH)
+    """
+    import shutil
+
+    config_path = Path.home() / ".nagori" / "config.json"
+    if config_path.exists():
+        try:
+            cfg = json.loads(config_path.read_text())
+            configured = cfg.get("claude_bin_path", "")
+            if configured and Path(configured).is_file():
+                return configured
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    found = shutil.which("claude")
+    return found or "claude"
+
+
 def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
     """Resume the Claude Code session and ask it to write SHORT_TERM.md."""
     session_id = item["session_id"]
+    claude_bin = _get_claude_bin()
 
     cmd = [
-        "claude",
+        claude_bin,
         "--resume", session_id,
         "--print", prompt,
         "--bare",
