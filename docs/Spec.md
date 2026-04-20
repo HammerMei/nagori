@@ -202,13 +202,39 @@ daemon removes it from the index.
   > the same PID within seconds of the original dying. `kill -0` alone would report the
   > recycled process as alive, preventing the session from ever being summarized.
 
-- Process all items in `pending_summary` → extract context → write files
-- If `ANTHROPIC_API_KEY` is available at daemon startup: use LLM for summary
-- Otherwise: use template extraction (see §4.5)
-- **Failure policy:** If summarization fails (network error, missing transcript, etc.),
-  increment a `retry_count` field on the `pending_summary` entry. After 3 retries,
-  move the entry to `pending_summary_failed` (dead-letter queue). Log the error.
-  Failed entries are never retried again but remain visible for manual inspection.
+- Process all items in `pending_summary` → summarize per tool (see below) → write files
+- **Failure policy:** If summarization fails, increment `retry_count`. After 3 retries,
+  move to `pending_summary_failed` (dead-letter queue). Log the error and stop retrying.
+
+**Summarization strategy by tool:**
+
+*Claude Code:*
+- If `ANTHROPIC_API_KEY` available: LLM summarizes the JSONL transcript (⭐⭐⭐)
+- Otherwise: template extraction from JSONL (⭐⭐, see §4.5)
+
+*OpenCode:*
+- Resume the session via `opencode run --session <id>` and ask the LLM to write the
+  summary directly. The LLM has the full conversation history loaded from SQLite — no
+  transcript parsing required. Quality is always ⭐⭐⭐ regardless of API key.
+
+  ```bash
+  opencode run --session <session_id> \
+    "Please write a handoff summary to .claude/context/SHORT_TERM.md \
+     following the nagori format. Summarize what was worked on, \
+     recent decisions, and what comes next."
+  ```
+
+  Session ID is retrieved from SQLite before (or after) the process exits:
+  ```sql
+  SELECT id FROM session
+  WHERE directory = '<project_cwd>'
+  ORDER BY time_updated DESC
+  LIMIT 1;
+  ```
+
+  This approach bypasses all transcript extraction complexity. If the session was
+  deleted from SQLite (unlikely), the entry is skipped — the user would have
+  lost the context regardless.
 
 **Why daemon over cron:**
 - Daemon loads API key at startup — no env-inheritance issues
@@ -225,18 +251,25 @@ Path is provided directly via `transcript_path` in the Stop hook stdin. No deriv
 
 Each line is a JSON event. Relevant types: `user`, `assistant`.
 
-#### OpenCode (SQLite) — Phase 2 auto-capture only
+#### OpenCode (SQLite)
 
 ```
 ~/Library/Application Support/opencode/opencode.db  (macOS)
 ~/.local/share/opencode/opencode.db                  (Linux)
 ```
 
-Query via `sqlite3` CLI or HTTP API (`GET /session/:id/message`).
+Nagori reads only the `session` table to look up session IDs — **not** message content.
+Message retrieval is handled by `opencode run --session <id>` (the LLM reads its own
+history). Schema reference:
 
-Phase 1 OpenCode support uses on-demand handoff only — the agent writes `SHORT_TERM.md`
-directly, so no SQLite access is needed in Phase 1. The SQLite reader is needed only
-for Phase 2 auto-capture (see §9).
+```sql
+SELECT id FROM session
+WHERE directory = '<project_cwd>'
+ORDER BY time_updated DESC
+LIMIT 1;
+```
+
+The `directory` column maps to the project working directory (cwd).
 
 ### 4.5 Context Extraction
 
@@ -437,13 +470,18 @@ picks exactly the session they want to resume.
 | Session ends (process death) | Daemon detects via `kill -0` → summarizes | One call (if API key available) | ⭐⭐⭐ / ⭐⭐ |
 | Next session starts | UserPromptSubmit hook injects SHORT_TERM.md (if fresh) | Zero | Uses previous capture |
 
-### OpenCode (Phase 1 — on-demand + injection only)
+### OpenCode (Phase 1 — full support)
 
 | Trigger | Executed By | LLM Cost | Quality |
 |---|---|---|---|
 | User says "save handoff" / `/handoff` | Agent writes directly | Zero | ⭐⭐⭐ |
+| Session ends (process death) | Daemon detects via `kill -0` → `opencode run --session <id>` → LLM writes | One call (OpenCode's configured model) | ⭐⭐⭐ |
 | Next session starts | `experimental.chat.system.transform` plugin injects SHORT_TERM.md | Zero | Uses previous capture |
-| Session ends (auto) | ❌ Phase 2 only | — | — |
+
+> **Why OpenCode auto-capture is simpler than Claude Code:** OpenCode sessions are
+> resumable by ID via `opencode run --session`. The LLM reads its own history from
+> SQLite and writes the summary directly — no transcript extraction, no template parsing,
+> no API key requirement beyond what OpenCode already has.
 
 ---
 
@@ -498,58 +536,53 @@ No additional infrastructure needed. Machine A writes SHORT_TERM.md → git push
 
 ## 9. Supported Tools
 
-| Tool | Session Storage | Phase 1 | Phase 2 |
-|---|---|---|---|
-| Claude Code | `~/.claude/projects/*/*.jsonl` | Full (on-demand + auto-capture + injection) | — |
-| OpenCode | `opencode.db` (SQLite) | On-demand handoff + context injection | Auto-capture via SSE daemon |
+| Tool | Session Storage | Phase 1 |
+|---|---|---|
+| Claude Code | `~/.claude/projects/*/*.jsonl` | Full (on-demand + auto-capture + injection) |
+| OpenCode | `opencode.db` (SQLite) | Full (on-demand + auto-capture + injection) |
 
 Additional tools can be supported by implementing the `SessionReader` interface.
 
-### OpenCode — Phase 1 Scope
+### OpenCode — Phase 1 Design
 
-Phase 1 delivers two of the three nagori capabilities for OpenCode:
+**On-demand handoff (§4.7):** Identical to Claude Code. The agent writes `SHORT_TERM.md`
+directly when the user says "save handoff" / `/handoff`.
 
-**On-demand handoff (§4.7):** Works identically to Claude Code. The agent writes
-`SHORT_TERM.md` directly when the user says "save handoff" / `/handoff`. No hooks,
-no SQLite access, no daemon needed. The agent is the LLM and is already in context —
-quality is highest.
+**Auto-capture on session end:** When the OpenCode process dies, the daemon retrieves
+the session ID from SQLite and resumes the session via `opencode run --session <id>` to
+ask the LLM to write the summary. No transcript parsing needed — the LLM already has
+the full conversation history. Quality is always ⭐⭐⭐. See §4.3 for the full flow.
 
-**Context injection:** OpenCode's plugin API exposes
-`experimental.chat.system.transform`, which fires before every LLM call and can push
-content into the system prompt array:
+```sql
+-- Get session ID for the current project
+SELECT id FROM session
+WHERE directory = '<project_cwd>'
+ORDER BY time_updated DESC
+LIMIT 1;
+```
+
+If the session was deleted from SQLite, auto-capture is skipped gracefully. The
+on-demand handoff is the safety net for this (unlikely) case.
+
+**Context injection:** Via an OpenCode plugin using `experimental.chat.system.transform`,
+which fires before every LLM call and pushes content into the system prompt array:
 
 ```typescript
-// .opencode/plugins/nagori.ts
+// .opencode/plugins/nagori.ts  (installed by setup.py)
 export default async () => ({
   "experimental.chat.system.transform": async (_input, output) => {
     const f = ".claude/context/SHORT_TERM.md"
     if (await fs.exists(f)) {
-      const age = Date.now() - (await fs.stat(f)).mtime
-      if (age < short_term_ttl_ms) {
-        const content = await fs.readFile(f, "utf8")
-        // Parse **Ended:** field to check age (not mtime — see §4.9)
-        output.system.push(content)
-      }
+      const ended = parseEndedField(await fs.readFile(f, "utf8"))
+      const age = Date.now() - ended.getTime()
+      if (age < short_term_ttl_ms) output.system.push(content)
     }
   }
 })
 ```
 
-> ⚠️ `experimental.chat.system.transform` carries the `experimental.` prefix —
-> it may change without a semver bump. Nagori will pin to confirmed working versions.
-
-**What's deferred to Phase 2:** Auto-capture on session end. This requires an SSE
-daemon subscribing to `GET /event`, watching for `Bus.InstanceDisposed`, then querying
-`GET /session/:id/message` against the running server before it shuts down.
-The complexity and timing sensitivity make it a Phase 2 item.
-
-**Phase 1 user workflow for OpenCode:**
-```
-Work in OpenCode session...
-→ Before ending: say "save handoff"
-→ Agent writes SHORT_TERM.md
-→ Next session: context auto-injected via plugin
-```
+> ⚠️ `experimental.chat.system.transform` carries the `experimental.` prefix and
+> may change without a semver bump. Nagori will pin to confirmed working versions.
 
 ---
 
