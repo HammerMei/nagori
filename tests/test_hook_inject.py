@@ -155,6 +155,34 @@ class TestRunInjectHook:
         captured = capsys.readouterr()
         assert captured.out.strip() == ""
 
+    def test_only_injects_once_per_session(self, project: Path, capsys) -> None:
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        # First call — should inject
+        run_inject_hook(self._payload(project))
+        first = capsys.readouterr().out.strip()
+        assert first != ""
+
+        # Second call with same session_id — should be silent
+        run_inject_hook(self._payload(project))
+        second = capsys.readouterr().out.strip()
+        assert second == ""
+
+    def test_different_session_injects_again(self, project: Path, capsys) -> None:
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        payload_a = {**self._payload(project), "session_id": "session-a"}
+        payload_b = {**self._payload(project), "session_id": "session-b"}
+
+        run_inject_hook(payload_a)
+        capsys.readouterr()  # discard
+
+        run_inject_hook(payload_b)
+        second = capsys.readouterr().out.strip()
+        assert second != ""  # different session — should inject
+
     def test_returns_zero_on_exception(self, project: Path, capsys) -> None:
         with mock.patch(
             "nagori.hook_inject._find_project", side_effect=RuntimeError("boom")

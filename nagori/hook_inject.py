@@ -41,11 +41,16 @@ def run_inject_hook(payload: dict) -> int:
     """
     try:
         cwd = payload.get("cwd", "")
+        session_id = payload.get("session_id", "")
         project = _find_project(cwd or Path.cwd())
         config = _load_config(project)
 
         mode = config.get("auto_inject_mode", "notice")
         if mode == "off":
+            return 0
+
+        # Only inject once per session — skip if we've already notified this session.
+        if session_id and _already_injected(project, session_id):
             return 0
 
         short_term = project / ".claude" / "context" / "SHORT_TERM.md"
@@ -88,6 +93,10 @@ def run_inject_hook(payload: dict) -> int:
             )
             notice = injection
 
+        # Mark this session as injected so subsequent prompts are skipped.
+        if session_id:
+            _mark_injected(project, session_id)
+
         # Output injection for the hook framework to pick up.
         # - additionalContext: injected into Claude's context (Claude sees the handoff)
         # - systemMessage: shown in the terminal UI so the user sees the notice
@@ -103,6 +112,25 @@ def run_inject_hook(payload: dict) -> int:
     except Exception as exc:  # noqa: BLE001
         logger.error("inject hook error: %s", exc, exc_info=True)
         return 0  # Never fail the agent
+
+
+def _injected_marker(project: Path, session_id: str) -> Path:
+    """Return path to the per-session injection marker file."""
+    safe = session_id.replace("/", "_")[:40]
+    return project / ".claude" / "context" / f".injected-{safe}"
+
+
+def _already_injected(project: Path, session_id: str) -> bool:
+    return _injected_marker(project, session_id).exists()
+
+
+def _mark_injected(project: Path, session_id: str) -> None:
+    marker = _injected_marker(project, session_id)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError as exc:
+        logger.debug("could not write injection marker: %s", exc)
 
 
 def _find_project(cwd: str | Path) -> Path:

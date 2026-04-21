@@ -42,6 +42,7 @@ LAUNCHD_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL
 GITIGNORE_ENTRIES = [
     ".claude/context/registry.json",
     ".claude/context/registry.lock",
+    ".claude/context/.injected-*",
 ]
 
 
