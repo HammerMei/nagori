@@ -71,6 +71,13 @@ def run_inject_hook(payload: dict) -> int:
 
         if mode == "full":
             injection = content
+            # Full mode: show a short notice in the terminal, inject full content into context
+            label = _parse_label(content)
+            age_str = _format_age(age_s)
+            notice = (
+                f"📌 Handoff available: {label} ({age_str}). "
+                "Run `nagori load` to resume, or `nagori list` for recent sessions."
+            )
         else:
             # mode == "notice" (default)
             label = _parse_label(content)
@@ -79,10 +86,13 @@ def run_inject_hook(payload: dict) -> int:
                 f"📌 Handoff available: {label} ({age_str}). "
                 "Run `nagori load` to resume, or `nagori list` for recent sessions."
             )
+            notice = injection
 
         # Output injection for the hook framework to pick up.
-        # Claude Code UserPromptSubmit hooks use hookSpecificOutput/additionalContext.
+        # - additionalContext: injected into Claude's context (Claude sees the handoff)
+        # - systemMessage: shown in the terminal UI so the user sees the notice
         print(json.dumps({
+            "systemMessage": notice,
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
                 "additionalContext": injection,
