@@ -15,7 +15,7 @@ from nagori.registry import read
 
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
-    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "context").mkdir(parents=True)
     return tmp_path
 
 
@@ -39,6 +39,15 @@ class TestRunStopHook:
         assert len(data["active"]) == 1
         entry = list(data["active"].values())[0]
         assert entry["session_id"] == "s1"
+
+    def test_skips_uninitialized_project(self, tmp_path: Path) -> None:
+        """Projects without .claude/context/ should be silently skipped."""
+        (tmp_path / ".claude").mkdir()  # .claude exists but not .claude/context/
+        payload = _make_payload(tmp_path)
+        result = run_stop_hook(payload)
+        assert result == 0
+        data = read(tmp_path)
+        assert data["active"] == {}
 
     def test_missing_session_id_is_noop(self, project: Path) -> None:
         payload = {"cwd": str(project), "hook_event_name": "Stop"}

@@ -269,7 +269,10 @@ def _install_launchd() -> None:
     LAUNCHD_PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
     LAUNCHD_PLIST_PATH.write_text(plist)
 
-    # Unload first (in case of reinstall) then load
+    # Force-stop existing daemon if running (kill -9 via bootout)
+    _kill_existing_daemon()
+
+    # Unload then load to register with launchd
     subprocess.run(
         ["launchctl", "unload", str(LAUNCHD_PLIST_PATH)],
         capture_output=True,
@@ -279,6 +282,26 @@ def _install_launchd() -> None:
         check=True,
         capture_output=True,
     )
+
+
+def _kill_existing_daemon() -> None:
+    """Kill the currently running daemon process (if any) before reinstalling."""
+    import signal
+
+    pid_file = NAGORI_HOME / "daemon.pid"
+    if not pid_file.exists():
+        return
+    try:
+        pid = int(pid_file.read_text().strip())
+        os.kill(pid, signal.SIGTERM)
+        import time; time.sleep(0.5)
+        # Force kill if still alive
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    except (ValueError, ProcessLookupError, OSError):
+        pass
 
 
 def _uninstall_launchd() -> None:
