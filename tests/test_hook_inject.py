@@ -114,9 +114,10 @@ class TestRunInjectHook:
         assert captured.out.strip() != ""
 
         output = json.loads(captured.out)
-        assert "system" in output
-        assert "auth refactor done" in output["system"]
-        assert "nagori load" in output["system"]
+        assert "hookSpecificOutput" in output
+        ctx = output["hookSpecificOutput"]["additionalContext"]
+        assert "auth refactor done" in ctx
+        assert "nagori load" in ctx
 
     def test_full_mode_injects_entire_file(self, project: Path, capsys) -> None:
         now = datetime.now(timezone.utc)
@@ -130,7 +131,7 @@ class TestRunInjectHook:
         assert result == 0
         captured = capsys.readouterr()
         output = json.loads(captured.out)
-        assert "# Nagori — Short-Term Memory" in output["system"]
+        assert "# Nagori — Short-Term Memory" in output["hookSpecificOutput"]["additionalContext"]
 
     def test_off_mode_no_output(self, project: Path, capsys) -> None:
         now = datetime.now(timezone.utc)

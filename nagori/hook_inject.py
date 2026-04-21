@@ -80,8 +80,14 @@ def run_inject_hook(payload: dict) -> int:
                 "Run `nagori load` to resume, or `nagori list` for recent sessions."
             )
 
-        # Output injection for the hook framework to pick up
-        print(json.dumps({"system": injection}))
+        # Output injection for the hook framework to pick up.
+        # Claude Code UserPromptSubmit hooks use hookSpecificOutput/additionalContext.
+        print(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": injection,
+            }
+        }))
         return 0
 
     except Exception as exc:  # noqa: BLE001
