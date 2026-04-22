@@ -8,6 +8,7 @@ Commands:
   nagori inject-hook                  Run UserPromptSubmit hook (reads JSON from stdin)
   nagori daemon                       Run the process monitor daemon
   nagori status --cwd <dir>           Show active session info for a directory
+  nagori search <query> [--cwd <dir>] Search session archive by keyword
 """
 
 from __future__ import annotations
@@ -99,6 +100,18 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     from nagori.daemon import run_daemon
 
     return run_daemon()
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    from nagori.search import search_archive, format_results
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+    query = " ".join(args.query)
+
+    results = search_archive(project, query, max_results=args.max_results)
+    print(format_results(results, query))
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -200,6 +213,30 @@ def main() -> None:
         help="Run the process monitor daemon",
     )
     p_daemon.set_defaults(func=cmd_daemon)
+
+    # search
+    p_search = subparsers.add_parser(
+        "search",
+        help="Search session archive by keyword",
+    )
+    p_search.add_argument(
+        "query",
+        nargs="+",
+        help="Search terms (e.g. nagori search auth refactor)",
+    )
+    p_search.add_argument(
+        "--cwd",
+        default=".",
+        help="Project working directory (default: current dir)",
+    )
+    p_search.add_argument(
+        "--max-results",
+        type=int,
+        default=10,
+        dest="max_results",
+        help="Maximum number of results to return (default: 10)",
+    )
+    p_search.set_defaults(func=cmd_search)
 
     # status
     p_status = subparsers.add_parser(
