@@ -20,28 +20,12 @@ Load this skill when the user says any of:
 
 ## What to do
 
-1. Check if the archive exists:
+1. Run:
    ```bash
-   ls .claude/context/archive/sessions/ 2>/dev/null | sort -r | head -20
+   nagori list-sessions --cwd .
    ```
 
-2. If no archive or empty:
-   > No session archives found in `.claude/context/archive/sessions/`. Run `/handoff` to create one.
+2. Present the output to the user as-is — the command formats it.
 
-3. If archives exist, read each one and extract the header line (first line after `# Nagori`).
-   Parse: **Session**, **Ended**, **Type**, **Label** from the header.
-
-4. Display as a numbered list:
-
-   ```
-   Recent handoffs:
-   [1] 2026-04-19 16:32 UTC  abc-123  auth-refactor done    (on-demand)
-   [2] 2026-04-19 14:10 UTC  def-456  ui-redesign           (auto)
-   [3] 2026-04-18 09:00 UTC  xyz-789  api-cleanup           (auto)
-   
-   Run `nagori load [n]` to resume a session, or `nagori load` for the latest.
-   ```
-
-5. Also show the current `SHORT_TERM.md` status if it exists:
-   Parse the **Ended** field and compute age. Example:
-   > Current handoff: auth-refactor done (2h ago)
+3. Ask if they want to load one:
+   > Want to resume a session? Say `nagori load <n>` or `nagori load <label>`.

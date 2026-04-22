@@ -167,7 +167,7 @@ def _find_claude_bin() -> str:
 
 def _add_hooks_to_settings() -> None:
     """
-    Add nagori Stop + UserPromptSubmit hooks to ~/.claude/settings.json.
+    Add nagori Stop + UserPromptSubmit hooks and allowlist to ~/.claude/settings.json.
 
     Additive — preserves existing hooks (spec §11).
     """
@@ -188,14 +188,35 @@ def _add_hooks_to_settings() -> None:
         command=NAGORI_HOOK_INJECT,
     )
 
+    # Allowlist all nagori CLI commands so skills don't prompt for bash permission
+    _add_allowlist_entry(settings, "Bash(nagori *)")
+
     _write_settings(GLOBAL_SETTINGS, settings)
 
 
+def _add_allowlist_entry(settings: dict, rule: str) -> None:
+    """Add a permission allow rule. Idempotent."""
+    perms = settings.setdefault("permissions", {})
+    allow = perms.setdefault("allow", [])
+    if rule not in allow:
+        allow.append(rule)
+
+
 def _remove_hooks_from_settings() -> None:
-    """Remove nagori hooks from settings.json."""
+    """Remove nagori hooks and allowlist entries from settings.json."""
     if not GLOBAL_SETTINGS.exists():
         return
     settings = _read_settings(GLOBAL_SETTINGS)
+
+    # Remove allowlist entry
+    perms = settings.get("permissions", {})
+    allow = perms.get("allow", [])
+    perms["allow"] = [r for r in allow if r != "Bash(nagori *)"]
+    if not perms["allow"]:
+        perms.pop("allow", None)
+    if not perms:
+        settings.pop("permissions", None)
+
     hooks = settings.get("hooks", {})
 
     for event in ("Stop", "UserPromptSubmit"):

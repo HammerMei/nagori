@@ -102,6 +102,48 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     return run_daemon()
 
 
+def cmd_list_sessions(args: argparse.Namespace) -> int:
+    from nagori.archive import list_sessions, format_list
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+    entries = list_sessions(project, limit=args.limit)
+    print(format_list(entries, project))
+    return 0
+
+
+def cmd_show_session(args: argparse.Namespace) -> int:
+    from nagori.archive import list_sessions, resolve_session
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+
+    selector = args.selector
+
+    # "latest" → SHORT_TERM.md
+    if not selector or selector.lower() == "latest":
+        short_term = project / ".claude" / "context" / "SHORT_TERM.md"
+        if not short_term.exists():
+            print("No current handoff found. Run `/handoff` to create one.", file=sys.stderr)
+            return 1
+        print(short_term.read_text())
+        return 0
+
+    entries = list_sessions(project, limit=200)  # search wide
+    entry = resolve_session(entries, selector)
+
+    if entry is None:
+        print(
+            f'No session found matching "{selector}". '
+            "Run `nagori list-sessions` to see available sessions.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(entry.path.read_text())
+    return 0
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from nagori.search import search_archive, format_results
 
@@ -213,6 +255,32 @@ def main() -> None:
         help="Run the process monitor daemon",
     )
     p_daemon.set_defaults(func=cmd_daemon)
+
+    # list-sessions
+    p_list = subparsers.add_parser(
+        "list-sessions",
+        help="List recent session archives",
+    )
+    p_list.add_argument("--cwd", default=".", help="Project working directory")
+    p_list.add_argument(
+        "--limit", type=int, default=20,
+        help="Max sessions to show (default: 20)",
+    )
+    p_list.set_defaults(func=cmd_list_sessions)
+
+    # show-session
+    p_show = subparsers.add_parser(
+        "show-session",
+        help="Print the content of a session (by index, ID prefix, or label)",
+    )
+    p_show.add_argument(
+        "selector",
+        nargs="?",
+        default="latest",
+        help='Session selector: number, ID prefix, label substring, or "latest" (default)',
+    )
+    p_show.add_argument("--cwd", default=".", help="Project working directory")
+    p_show.set_defaults(func=cmd_show_session)
 
     # search
     p_search = subparsers.add_parser(
