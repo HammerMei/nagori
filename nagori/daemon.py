@@ -186,6 +186,11 @@ def _load_projects_index() -> list[str]:
 def _poll_project(project: Path) -> None:
     from nagori.registry import mark_dead, pop_pending, read
 
+    # Remove stale duplicate active entries sharing the same session_id.
+    # This accumulates when hook subprocesses each register under their own PID
+    # (getppid() falls back to getpid() when a shell intermediary is present).
+    _dedup_active(project)
+
     data = read(project)
 
     # Detect dead sessions in active map
@@ -211,6 +216,48 @@ def _poll_project(project: Path) -> None:
         if item is None:
             break
         _summarize(project, item)
+
+
+def _dedup_active(project: Path) -> None:
+    """
+    Remove duplicate active entries that share the same session_id.
+
+    When Stop hooks fire via a shell intermediary (sh -c "nagori update-registry"),
+    each invocation has a unique parent-shell PID.  getppid() falls back to getpid()
+    in that case, so every response creates a new active entry.  We keep the most
+    recently seen entry per session_id and drop the rest without queuing them.
+    """
+    from nagori.registry import _registry_lock, _write_atomic, read
+
+    try:
+        with _registry_lock(project):
+            data = read(project)
+            by_session: dict[str, list[str]] = {}
+            for pid_str, entry in data["active"].items():
+                sid = entry.get("session_id", "")
+                by_session.setdefault(sid, []).append(pid_str)
+
+            changed = False
+            for sid, pids in by_session.items():
+                if len(pids) <= 1:
+                    continue
+                # Keep the entry with the most recent last_seen; drop the rest.
+                pids.sort(
+                    key=lambda p: data["active"][p].get("last_seen", ""),
+                    reverse=True,
+                )
+                for stale_pid in pids[1:]:
+                    logger.debug(
+                        "removing stale duplicate active entry pid=%s for session %s",
+                        stale_pid, sid,
+                    )
+                    data["active"].pop(stale_pid)
+                    changed = True
+
+            if changed:
+                _write_atomic(project, data)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("_dedup_active error for %s: %s", project, exc)
 
 
 def _is_dead(pid: int, tool: str) -> bool:
@@ -290,7 +337,10 @@ def _summarize(project: Path, item: dict) -> None:
         elif tool == "opencode":
             _summarize_opencode(project, item, prompt)
         else:
-            logger.warning("unknown tool '%s' — skipping summarization", tool)
+            logger.warning(
+                "unknown tool '%s' for session %s — moving to DLQ", tool, session_id
+            )
+            move_to_failed(project, item)
             return  # No retry for unknown tools
     except Exception as exc:  # noqa: BLE001
         logger.error("summarization failed (attempt %d): %s", retry_count + 1, exc)
@@ -416,7 +466,19 @@ def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
             f"opencode run failed (exit {result.returncode}): {result.stderr[:200]}"
         )
 
-    logger.info("summarization complete for opencode session %s", session_id)
+    # opencode run streams the LLM response to stdout, same as claude --resume.
+    # Capture and write it — the daemon writes the file to avoid .claude/ write-protection.
+    content = result.stdout.strip()
+    if not content:
+        raise RuntimeError("opencode run produced empty output — no summary written")
+
+    short_term = project / ".claude" / "context" / "SHORT_TERM.md"
+    short_term.parent.mkdir(parents=True, exist_ok=True)
+    short_term.write_text(content + "\n")
+
+    _archive_copy(project, session_id, content)
+
+    logger.info("summarization complete for opencode session %s → %s", session_id, short_term)
 
 
 def _archive_copy(project: Path, session_id: str, content: str) -> None:

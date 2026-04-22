@@ -138,6 +138,17 @@ class TestResolveSession:
         result = resolve_session(entries, "auth")
         assert result.session_id == "first-id"  # index 1 = most recent
 
+    def test_out_of_range_digit_falls_through_to_label(self) -> None:
+        """A number larger than list size should fall through to label/ID search."""
+        dt = datetime(2026, 4, 19, 10, tzinfo=timezone.utc)
+        entries = [
+            SessionEntry(1, Path("a.md"), "deadbeef", "feature 2024", dt, "auto"),
+        ]
+        # "2024" is out of range as an index (only 1 entry) but matches the label
+        result = resolve_session(entries, "2024")
+        assert result is not None
+        assert result.session_id == "deadbeef"
+
 
 # --- format_list -------------------------------------------------------------
 

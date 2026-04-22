@@ -256,31 +256,33 @@ def main() -> None:
     )
     p_daemon.set_defaults(func=cmd_daemon)
 
-    # list-sessions
-    p_list = subparsers.add_parser(
-        "list-sessions",
-        help="List recent session archives",
-    )
-    p_list.add_argument("--cwd", default=".", help="Project working directory")
-    p_list.add_argument(
-        "--limit", type=int, default=20,
-        help="Max sessions to show (default: 20)",
-    )
-    p_list.set_defaults(func=cmd_list_sessions)
+    # list-sessions (and short alias: list)
+    for cmd_name in ("list-sessions", "list"):
+        p_list = subparsers.add_parser(
+            cmd_name,
+            help="List recent session archives",
+        )
+        p_list.add_argument("--cwd", default=".", help="Project working directory")
+        p_list.add_argument(
+            "--limit", type=int, default=20,
+            help="Max sessions to show (default: 20)",
+        )
+        p_list.set_defaults(func=cmd_list_sessions)
 
-    # show-session
-    p_show = subparsers.add_parser(
-        "show-session",
-        help="Print the content of a session (by index, ID prefix, or label)",
-    )
-    p_show.add_argument(
-        "selector",
-        nargs="?",
-        default="latest",
-        help='Session selector: number, ID prefix, label substring, or "latest" (default)',
-    )
-    p_show.add_argument("--cwd", default=".", help="Project working directory")
-    p_show.set_defaults(func=cmd_show_session)
+    # show-session (and short alias: load)
+    for cmd_name in ("show-session", "load"):
+        p_show = subparsers.add_parser(
+            cmd_name,
+            help="Print the content of a session (by index, ID prefix, or label)",
+        )
+        p_show.add_argument(
+            "selector",
+            nargs="?",
+            default="latest",
+            help='Session selector: number, ID prefix, label substring, or "latest" (default)',
+        )
+        p_show.add_argument("--cwd", default=".", help="Project working directory")
+        p_show.set_defaults(func=cmd_show_session)
 
     # search
     p_search = subparsers.add_parser(

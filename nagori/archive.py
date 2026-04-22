@@ -95,13 +95,18 @@ def resolve_session(entries: list[SessionEntry], selector: str) -> SessionEntry 
     """
     sel = selector.strip().lower()
 
-    # Numeric index
+    # Numeric index — only treat as index when the number is in range.
+    # Avoids misinterpreting an all-digit label substring (e.g. "2024") as index 2024.
     if sel.isdigit():
         idx = int(sel)
         for e in entries:
             if e.index == idx:
                 return e
-        return None
+        # No in-range index match — fall through to prefix/label search below.
+        if idx > len(entries):
+            pass  # explicitly fall through
+        else:
+            return None  # index was in range but no match (shouldn't happen)
 
     # Session ID prefix match
     for e in entries:
