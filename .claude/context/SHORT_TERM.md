@@ -1,24 +1,25 @@
 # Nagori — Short-Term Memory
-**Session:** 8a35d925-ccd8-4165-80da-641f2fe16122 | **Ended:** 2026-04-20T11:00:00Z | **Type:** auto | **Label:** Casual conversation, no work
+**Session:** eea1ec89 | **Ended:** 2026-04-22T09:28:32+00:00 | **Type:** auto | **Label:** Session navigation and exploration
 
 ---
 
 ## Recent Conversation
-- User asked for two jokes (scarecrow award, atom trust joke)
-- User inquired about available skills in Claude Code environment
-- No code work or technical tasks were performed
+- User listed recent sessions using `/nagori list` — reviewed 10 archived handoffs
+- User searched archive for "hello" — found 3 greeting-only sessions with no work
+- All interactions were informational; no substantive work performed
 
 ---
 
 ## Tools Used
-None
+[Bash] nagori list-sessions --cwd .
+[Bash] nagori search hello --cwd .
 
 ---
 
 ## Git Changes
-No uncommitted changes from this session.
+No uncommitted changes.
 
 ---
 
 ## Next Steps
-Ready for next task. User has uncommitted changes in docs/Spec.md, install.py, nagori/daemon.py, nagori/registry.py, and tests/test_registry.py from prior session.
+User can resume any archived session or continue with new work. Session was exploratory only.

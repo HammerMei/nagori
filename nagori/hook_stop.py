@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,7 @@ def run_stop_hook(payload: dict) -> int:
         # Update registry entry for this PID
         from nagori.registry import upsert_active
 
-        pid = os.getpid()
+        pid = _agent_pid()
         upsert_active(
             project=project,
             pid=pid,
@@ -81,6 +82,38 @@ def run_stop_hook(payload: dict) -> int:
         # Stop hook must never crash the agent — log and return 0
         logger.error("stop hook error: %s", exc, exc_info=True)
         return 0
+
+
+def _agent_pid() -> int:
+    """
+    Return the PID to register in the registry.
+
+    Ideally this is the Claude Code / OpenCode process PID, not the short-lived
+    hook subprocess PID. Using the agent's PID means all Stop hook invocations
+    for the same session share one registry entry, so the daemon only ever
+    creates one pending_summary item per session.
+
+    Strategy: check if our parent process is the agent (look for "claude" or
+    "opencode" in its command). If yes, return getppid(). Otherwise fall back to
+    getpid() — the deduplication in registry.mark_dead() prevents multiple
+    summarizations even in that case.
+    """
+    ppid = os.getppid()
+    if ppid <= 1:
+        return os.getpid()
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(ppid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        cmd = result.stdout.strip().lower()
+        if "claude" in cmd or "opencode" in cmd:
+            return ppid
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+    return os.getpid()
 
 
 def _find_project(cwd: str | Path) -> Path:

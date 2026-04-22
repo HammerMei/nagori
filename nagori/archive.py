@@ -6,10 +6,11 @@ Shared by `nagori list-sessions` and `nagori show-session`.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from nagori.utils import format_age, parse_ended_at as _parse_ended_at, parse_field as _parse_field
 
 
 @dataclass
@@ -75,9 +76,8 @@ def format_list(entries: list[SessionEntry], project: Path) -> str:
             label = _parse_field(content, "Label") or "handoff"
             ended_at = _parse_ended_at(content)
             if ended_at:
-                from nagori.hook_inject import _format_age
                 age = (datetime.now(timezone.utc) - ended_at).total_seconds()
-                lines.append(f"\nCurrent handoff: {label} ({_format_age(age)})")
+                lines.append(f"\nCurrent handoff: {label} ({format_age(age)})")
         except OSError:
             pass
 
@@ -119,25 +119,3 @@ def resolve_session(entries: list[SessionEntry], selector: str) -> SessionEntry 
     return None
 
 
-# --- helpers -----------------------------------------------------------------
-
-
-def _parse_field(content: str, field_name: str) -> str | None:
-    match = re.search(
-        rf"\*\*{re.escape(field_name)}:\*\*\s+([^\n|]+)",
-        content,
-    )
-    return match.group(1).strip() if match else None
-
-
-def _parse_ended_at(content: str) -> datetime | None:
-    raw = _parse_field(content, "Ended")
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except ValueError:
-        return None

@@ -24,9 +24,11 @@ import fcntl
 import json
 import os
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 NAGORI_HOME = Path.home() / ".nagori"
@@ -308,15 +310,13 @@ def _install_launchd() -> None:
 
 def _kill_existing_daemon() -> None:
     """Kill the currently running daemon process (if any) before reinstalling."""
-    import signal
-
     pid_file = NAGORI_HOME / "daemon.pid"
     if not pid_file.exists():
         return
     try:
         pid = int(pid_file.read_text().strip())
         os.kill(pid, signal.SIGTERM)
-        import time; time.sleep(0.5)
+        time.sleep(0.5)
         # Force kill if still alive
         try:
             os.kill(pid, signal.SIGKILL)

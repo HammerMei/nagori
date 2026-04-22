@@ -12,6 +12,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from nagori.utils import parse_field as _parse_field_util
+from nagori.utils import parse_ended_at as _parse_ended_at_util
+
 
 @dataclass
 class SearchResult:
@@ -124,22 +127,8 @@ def _score(content: str, terms: list[str]) -> tuple[int, list[str]]:
 
 
 def _parse_field(content: str, field_name: str) -> str | None:
-    """Extract a **FieldName:** value from the SHORT_TERM header."""
-    match = re.search(
-        rf"\*\*{re.escape(field_name)}:\*\*\s+([^\n|]+)",
-        content,
-    )
-    return match.group(1).strip() if match else None
+    return _parse_field_util(content, field_name)
 
 
 def _parse_ended_at(content: str) -> datetime | None:
-    raw = _parse_field(content, "Ended")
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except ValueError:
-        return None
+    return _parse_ended_at_util(content)

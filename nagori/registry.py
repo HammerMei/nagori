@@ -184,7 +184,9 @@ def upsert_active(
             # Session changed (e.g. /clear created a new session_id)
             old = data["active"].pop(key)
             old["ended_at"] = now
-            data["pending_summary"].append(_to_pending(old))
+            # Respect skip_capture and deduplicate before queuing
+            if not old.get("skip_capture") and not _already_pending(data, old["session_id"]):
+                data["pending_summary"].append(_to_pending(old))
             data["active"][key] = _new_entry(
                 pid, session_id, transcript_path, tool, now, effective_cwd
             )
@@ -212,6 +214,11 @@ def mark_dead(project: Path | str, pid: int) -> bool:
 
         if entry.get("skip_capture"):
             logger.info("skip_capture=true for session %s — not queuing", entry.get("session_id"))
+        elif _already_pending(data, entry["session_id"]):
+            logger.debug(
+                "session %s already in pending_summary — skipping duplicate",
+                entry.get("session_id"),
+            )
         else:
             entry["ended_at"] = now
             data["pending_summary"].append(_to_pending(entry))
@@ -341,6 +348,11 @@ def _new_entry(
         "last_seen": now,
         "skip_capture": False,
     }
+
+
+def _already_pending(data: dict, session_id: str) -> bool:
+    """Return True if session_id already has an entry in pending_summary."""
+    return any(e.get("session_id") == session_id for e in data.get("pending_summary", []))
 
 
 def _to_pending(entry: dict) -> dict:

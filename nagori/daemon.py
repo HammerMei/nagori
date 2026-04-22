@@ -19,6 +19,8 @@ import sys
 import time
 from pathlib import Path
 
+_shutdown_requested = False
+
 logger = logging.getLogger(__name__)
 
 DAEMON_PID_FILE = Path.home() / ".nagori" / "daemon.pid"
@@ -64,6 +66,8 @@ def run_daemon() -> int:
     """Main daemon entry point."""
     _ensure_singleton()
     _write_pid_file()
+    _setup_signal_handlers()
+    _clear_stale_summarizing()
 
     logger.info("nagori daemon started (pid=%d)", os.getpid())
 
@@ -75,6 +79,48 @@ def run_daemon() -> int:
         _remove_pid_file()
 
     return 0
+
+
+def _setup_signal_handlers() -> None:
+    """Handle SIGTERM so the PID file is removed on clean shutdown."""
+    def _handle_term(signum: int, frame: object) -> None:
+        global _shutdown_requested
+        logger.info("nagori daemon received SIGTERM — shutting down")
+        _shutdown_requested = True
+        _remove_pid_file()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _handle_term)
+
+
+def _clear_stale_summarizing() -> None:
+    """
+    Clear leftover summarizing[] entries from a previously crashed daemon.
+
+    If the daemon died mid-summarization, the session_id stays in summarizing[]
+    forever, preventing any future Stop hooks from re-registering that session.
+    Safe to clear on startup: no summarization can be in flight at boot time.
+    """
+    from nagori.registry import _registry_lock, _write_atomic, read
+
+    projects = _load_projects_index()
+    for project_str in projects:
+        project = Path(project_str)
+        if not project.exists():
+            continue
+        try:
+            with _registry_lock(project):
+                data = read(project)
+                if data.get("summarizing"):
+                    logger.info(
+                        "clearing stale summarizing entries for %s: %s",
+                        project,
+                        data["summarizing"],
+                    )
+                    data["summarizing"] = []
+                    _write_atomic(project, data)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not clear summarizing for %s: %s", project, exc)
 
 
 # --- Singleton ---------------------------------------------------------------
@@ -173,6 +219,10 @@ def _is_dead(pid: int, tool: str) -> bool:
 
     Spec §4.3: kill -0 + name check to guard against PID reuse.
     """
+    if pid <= 0:
+        # os.kill(0, 0) signals the whole process group; os.kill(-1, 0) signals
+        # everything. Treat invalid PIDs as dead to avoid unintended behavior.
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -222,10 +272,13 @@ def _summarize(project: Path, item: dict) -> None:
     tool = item.get("tool", "claude-code")
     ended_at = item.get("ended_at", "unknown")
 
+    # Escape any literal braces in the project path before calling .format()
+    # so a path like "/tmp/test{foo}" doesn't raise KeyError.
+    safe_project_dir = str(project).replace("{", "{{").replace("}", "}}")
     prompt = NAGORI_PROMPT.format(
         session_id=session_id,
         ended_at=ended_at,
-        project_dir=str(project),
+        project_dir=safe_project_dir,
     )
 
     from nagori.registry import mark_summarizing, unmark_summarizing

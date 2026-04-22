@@ -6,3 +6,6 @@ __pycache__/
 # nagori — machine-local registry (do not commit)
 .claude/context/registry.json
 .claude/context/registry.lock
+
+# nagori — machine-local registry (do not commit)
+.claude/context/.injected-*

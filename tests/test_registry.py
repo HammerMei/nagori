@@ -85,6 +85,22 @@ class TestUpsertActive:
         # New session in active
         assert data["active"]["1000"]["session_id"] == "s2"
 
+    def test_skip_capture_on_session_id_change_not_queued(self, project: Path) -> None:
+        """skip_capture=True on old session should prevent it being queued on /clear."""
+        from nagori.registry import _registry_lock, _write_atomic
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        with _registry_lock(project):
+            data = read(project)
+            data["active"]["1000"]["skip_capture"] = True
+            _write_atomic(project, data)
+
+        # Simulate /clear — new session_id on same PID
+        upsert_active(project, pid=1000, session_id="s2", transcript_path="/t/s2.jsonl")
+
+        data = read(project)
+        assert not any(e["session_id"] == "s1" for e in data["pending_summary"])
+        assert data["active"]["1000"]["session_id"] == "s2"
+
     def test_pid_key_stored_as_string(self, project: Path) -> None:
         upsert_active(project, pid=12345, session_id="s1", transcript_path="/t/s1.jsonl")
         data = read(project)
@@ -120,6 +136,19 @@ class TestMarkDead:
     def test_returns_false_for_missing_pid(self, project: Path) -> None:
         result = mark_dead(project, 9999)
         assert result is False
+
+    def test_no_duplicate_in_pending_when_same_session_marked_dead_twice(
+        self, project: Path
+    ) -> None:
+        """Two registry entries with the same session_id should only produce one pending item."""
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        upsert_active(project, pid=1001, session_id="s1", transcript_path="/t/s1.jsonl")
+        mark_dead(project, 1000)
+        mark_dead(project, 1001)
+
+        data = read(project)
+        session_ids = [e["session_id"] for e in data["pending_summary"]]
+        assert session_ids.count("s1") == 1
 
 
 class TestPopPending:

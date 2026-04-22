@@ -9,12 +9,12 @@ from unittest import mock
 
 import pytest
 
-from nagori.hook_inject import (
-    _format_age,
-    _parse_ended_at,
-    _parse_label,
-    run_inject_hook,
-)
+from nagori.hook_inject import run_inject_hook
+from nagori.utils import format_age as _format_age, parse_ended_at as _parse_ended_at, parse_field as _parse_field_util
+
+
+def _parse_label(content: str) -> str:
+    return _parse_field_util(content, "Label") or "handoff"
 
 # --- Unit tests for helper functions ---
 

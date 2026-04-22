@@ -21,10 +21,10 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from nagori.utils import format_age, parse_ended_at, parse_field
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,7 @@ def run_inject_hook(payload: dict) -> int:
             return 0
 
         content = short_term.read_text()
-        ended_at = _parse_ended_at(content)
+        ended_at = parse_ended_at(content)
 
         if ended_at is None:
             logger.debug("SHORT_TERM.md has no Ended: field — skipping injection")
@@ -74,24 +74,20 @@ def run_inject_hook(payload: dict) -> int:
             )
             return 0
 
+        label = parse_field(content, "Label") or "handoff"
+        age_str = format_age(age_s)
+        notice_line = (
+            f"📌 Handoff available: {label} ({age_str}). "
+            "Run `nagori load` to resume, or `nagori list` for recent sessions."
+        )
+
         if mode == "full":
             injection = content
-            # Full mode: show a short notice in the terminal, inject full content into context
-            label = _parse_label(content)
-            age_str = _format_age(age_s)
-            notice = (
-                f"📌 Handoff available: {label} ({age_str}). "
-                "Run `nagori load` to resume, or `nagori list` for recent sessions."
-            )
+            notice = notice_line
         else:
             # mode == "notice" (default)
-            label = _parse_label(content)
-            age_str = _format_age(age_s)
-            injection = (
-                f"📌 Handoff available: {label} ({age_str}). "
-                "Run `nagori load` to resume, or `nagori list` for recent sessions."
-            )
-            notice = injection
+            injection = notice_line
+            notice = notice_line
 
         # Mark this session as injected so subsequent prompts are skipped.
         if session_id:
@@ -168,45 +164,3 @@ def _load_config(project: Path) -> dict:
     return config
 
 
-def _parse_ended_at(content: str) -> datetime | None:
-    """
-    Extract the **Ended:** timestamp from SHORT_TERM.md header.
-
-    Header format: **Session:** <id> | **Ended:** <ISO-8601> | **Type:** ...
-    """
-    match = re.search(r"\*\*Ended:\*\*\s+([\d\-T:+Z]+)", content)
-    if not match:
-        return None
-    raw = match.group(1)
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except ValueError:
-        logger.debug("Could not parse Ended: value '%s'", raw)
-        return None
-
-
-def _parse_label(content: str) -> str:
-    """
-    Extract the **Label:** field from SHORT_TERM.md header.
-
-    Returns "handoff" as fallback if not found.
-    """
-    match = re.search(r"\*\*Label:\*\*\s+([^\n|]+)", content)
-    if match:
-        return match.group(1).strip()
-    return "handoff"
-
-
-def _format_age(age_s: float) -> str:
-    """Format age in seconds as a human-readable string."""
-    if age_s < 60:
-        return f"{int(age_s)}s ago"
-    elif age_s < 3600:
-        return f"{int(age_s / 60)}m ago"
-    elif age_s < 86400:
-        return f"{int(age_s / 3600)}h ago"
-    else:
-        return f"{int(age_s / 86400)}d ago"
