@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +42,11 @@ def run_inject_hook(payload: dict) -> int:
     Returns 0 always (hook should not fail the agent).
     """
     try:
+        # Skip injection for non-interactive (--print / -p) runs such as ACG.
+        if _is_print_mode():
+            logger.debug("inject hook: --print / -p mode detected — skipping injection")
+            return 0
+
         cwd = payload.get("cwd", "")
         session_id = payload.get("session_id", "")
         project = _find_project(cwd or Path.cwd())
@@ -108,6 +115,29 @@ def run_inject_hook(payload: dict) -> int:
     except Exception as exc:  # noqa: BLE001
         logger.error("inject hook error: %s", exc, exc_info=True)
         return 0  # Never fail the agent
+
+
+def _is_print_mode() -> bool:
+    """
+    Return True if the parent claude process was invoked with --print / -p.
+
+    Mirrors the same check in hook_stop.py — both hooks skip processing for
+    non-interactive automated runs.
+    """
+    ppid = os.getppid()
+    if ppid <= 1:
+        return False
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(ppid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        parts = result.stdout.strip().split()
+        return "-p" in parts or "--print" in parts
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return False
 
 
 def _injected_marker(project: Path, session_id: str) -> Path:

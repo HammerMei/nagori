@@ -34,6 +34,13 @@ def run_stop_hook(payload: dict) -> int:
     The hook should not fail loudly (errors are logged only).
     """
     try:
+        # Skip registration for non-interactive (--print / -p) runs such as ACG.
+        # These sessions are automated and should not auto-capture; on-demand
+        # /handoff is the right integration point for automated workflows.
+        if _is_print_mode():
+            logger.debug("stop hook: --print / -p mode detected — skipping registration")
+            return 0
+
         session_id = payload.get("session_id", "")
         transcript_path = payload.get("transcript_path", "")
         cwd = payload.get("cwd", "")
@@ -82,6 +89,30 @@ def run_stop_hook(payload: dict) -> int:
         # Stop hook must never crash the agent — log and return 0
         logger.error("stop hook error: %s", exc, exc_info=True)
         return 0
+
+
+def _is_print_mode() -> bool:
+    """
+    Return True if the parent claude process was invoked with --print / -p.
+
+    Used to detect non-interactive automated runs (e.g. ACG) so nagori can
+    skip auto-capture entirely.  On-demand /handoff still works for those
+    workflows — they just need to trigger it explicitly.
+    """
+    ppid = os.getppid()
+    if ppid <= 1:
+        return False
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(ppid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        parts = result.stdout.strip().split()
+        return "-p" in parts or "--print" in parts
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return False
 
 
 def _agent_pid() -> int:

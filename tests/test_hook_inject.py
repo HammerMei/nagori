@@ -189,3 +189,25 @@ class TestRunInjectHook:
         ):
             result = run_inject_hook(self._payload(project))
         assert result == 0
+
+    def test_skips_print_mode(self, project: Path, capsys) -> None:
+        """--print / -p runs (e.g. ACG) must not inject context."""
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        with mock.patch("nagori.hook_inject._is_print_mode", return_value=True):
+            result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == ""
+
+    def test_injects_in_interactive_mode(self, project: Path, capsys) -> None:
+        """Normal interactive sessions still inject as usual."""
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        with mock.patch("nagori.hook_inject._is_print_mode", return_value=False):
+            result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() != ""

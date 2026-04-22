@@ -79,3 +79,19 @@ class TestRunStopHook:
 
         projects = json.loads(index_path.read_text())
         assert projects.count(str(project)) == 1
+
+    def test_skips_print_mode(self, project: Path) -> None:
+        """--print / -p invocations (e.g. ACG) must not register sessions."""
+        with mock.patch("nagori.hook_stop._is_print_mode", return_value=True):
+            result = run_stop_hook(_make_payload(project))
+        assert result == 0
+        data = read(project)
+        assert data["active"] == {}
+
+    def test_registers_in_interactive_mode(self, project: Path) -> None:
+        """Normal interactive sessions (not -p) still register as usual."""
+        with mock.patch("nagori.hook_stop._is_print_mode", return_value=False):
+            result = run_stop_hook(_make_payload(project))
+        assert result == 0
+        data = read(project)
+        assert len(data["active"]) == 1
