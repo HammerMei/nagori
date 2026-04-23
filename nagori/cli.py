@@ -289,13 +289,14 @@ def main() -> None:
             "--limit", type=int, default=20,
             help="Max sessions to show (default: 20)",
         )
-        p_list.add_argument(
+        scope_list = p_list.add_mutually_exclusive_group()
+        scope_list.add_argument(
             "--all",
             action="store_true",
             dest="all_projects",
             help="List sessions across all projects",
         )
-        p_list.add_argument(
+        scope_list.add_argument(
             "--project",
             dest="project_id",
             metavar="PROJECT_ID",
@@ -346,13 +347,14 @@ def main() -> None:
         dest="max_results",
         help="Maximum number of results to return (default: 10)",
     )
-    p_search.add_argument(
+    scope_search = p_search.add_mutually_exclusive_group()
+    scope_search.add_argument(
         "--all",
         action="store_true",
         dest="all_projects",
         help="Search across all projects",
     )
-    p_search.add_argument(
+    scope_search.add_argument(
         "--project",
         dest="project_id",
         metavar="PROJECT_ID",
