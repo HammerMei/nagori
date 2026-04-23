@@ -178,6 +178,21 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_project_id(args: argparse.Namespace) -> int:
+    """Print the resolved project_id for a directory — used by skills and scripts."""
+    from nagori.utils import resolve_project_id, nagori_sessions_dir
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+    project_id = resolve_project_id(project)
+
+    if getattr(args, "sessions_dir", False):
+        print(nagori_sessions_dir(project_id))
+    else:
+        print(project_id)
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     from nagori.registry import read
 
@@ -361,6 +376,20 @@ def main() -> None:
         help="Search a specific project by ID",
     )
     p_search.set_defaults(func=cmd_search)
+
+    # project-id
+    p_pid = subparsers.add_parser(
+        "project-id",
+        help="Print the resolved project ID for a directory (used by skills/scripts)",
+    )
+    p_pid.add_argument("--cwd", default=".", help="Project working directory")
+    p_pid.add_argument(
+        "--sessions-dir",
+        action="store_true",
+        dest="sessions_dir",
+        help="Print the full ~/.nagori/sessions/<project-id>/ path instead",
+    )
+    p_pid.set_defaults(func=cmd_project_id)
 
     # status
     p_status = subparsers.add_parser(

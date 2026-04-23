@@ -23,7 +23,7 @@ Load this skill when the user says any of:
 
 Run:
 ```bash
-nagori show-session <selector> --cwd .
+nagori load <selector> --cwd .
 ```
 
 Where `<selector>` is:
@@ -34,10 +34,10 @@ Where `<selector>` is:
 
 Examples:
 ```bash
-nagori show-session --cwd .           # latest handoff
-nagori show-session 2 --cwd .         # 2nd in list
-nagori show-session auth --cwd .      # label match
-nagori show-session 96ccd0cf --cwd .  # session ID prefix
+nagori load --cwd .           # latest handoff
+nagori load 2 --cwd .         # 2nd in list
+nagori load auth --cwd .      # label match
+nagori load 96ccd0cf --cwd .  # session ID prefix
 ```
 
 If multiple sessions match a label, the most recent is returned.

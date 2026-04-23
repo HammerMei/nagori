@@ -22,7 +22,7 @@ Load this skill when the user says any of:
 
 1. Run:
    ```bash
-   nagori list-sessions --cwd .
+   nagori list --cwd .
    ```
 
 2. Present the output to the user as-is — the command formats it.

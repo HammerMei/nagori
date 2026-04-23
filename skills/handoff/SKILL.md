@@ -8,7 +8,8 @@ description: >
 
 # Skill: handoff
 
-Write a session handoff summary directly to `.claude/context/SHORT_TERM.md`.
+Write a session handoff summary directly to nagori's session storage so the next
+session can pick up with full context.
 
 ## When to use
 
@@ -21,12 +22,20 @@ Load this skill when the user says any of:
 
 Also accept an optional label: `"save handoff: auth-refactor done"` — use it in the Label field.
 
-## What to write
+## Step 1 — resolve the session storage path
+
+```bash
+SESSIONS_DIR=$(nagori project-id --sessions-dir --cwd .)
+```
+
+This gives you e.g. `/Users/alice/.nagori/sessions/nagori`. All files go under this directory.
+
+## Step 2 — write SHORT_TERM.md
 
 Write the file **directly** — you are the LLM, you have full context, this is the
 highest-quality capture path. No daemon, no resume needed.
 
-**File:** `.claude/context/SHORT_TERM.md`
+**File:** `$SESSIONS_DIR/SHORT_TERM.md`
 
 **Format (fill in all bracketed sections):**
 
@@ -61,19 +70,19 @@ highest-quality capture path. No daemon, no resume needed.
 3. Git changes — run `git diff HEAD --stat` and paste the output
 4. Everything else — synthesize from your current context window
 
-## Also create an archive copy
+## Step 3 — create an archive copy
 
 After writing `SHORT_TERM.md`, create a timestamped archive copy:
 
 ```bash
-# Path format: .claude/context/archive/sessions/<ISO-timestamp>-<session-id-short>-<label-slug>.md
-# Example: .claude/context/archive/sessions/2026-04-19T1632-abc123-auth-done.md
+mkdir -p "$SESSIONS_DIR/archive"
+# Filename format: <ISO-timestamp>-<session-id-short>-<label-slug>.md
+# Example: 2026-04-19T1632-abc123-auth-done.md
 ```
 
-Create the archive directory if needed (`mkdir -p .claude/context/archive/sessions/`), then
-copy the file there with the timestamped name.
+Copy the file there with the timestamped name.
 
-## Confirm to the user
+## Step 4 — confirm to the user
 
 After writing both files, confirm briefly:
 
