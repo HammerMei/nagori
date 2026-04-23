@@ -107,35 +107,49 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
 
     cwd = Path(args.cwd).resolve()
     project = _find_project(cwd)
-    entries = list_sessions(project, limit=args.limit)
-    print(format_list(entries, project))
+    all_projects = getattr(args, "all_projects", False)
+    project_id = getattr(args, "project_id", None)
+
+    entries = list_sessions(
+        project,
+        limit=args.limit,
+        all_projects=all_projects,
+        project_id=project_id,
+    )
+    print(format_list(entries, project, show_project=all_projects or bool(project_id)))
     return 0
 
 
 def cmd_show_session(args: argparse.Namespace) -> int:
     from nagori.archive import list_sessions, resolve_session
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
 
     cwd = Path(args.cwd).resolve()
     project = _find_project(cwd)
-
     selector = args.selector
+    target_project_id = getattr(args, "project_id", None)
 
-    # "latest" → SHORT_TERM.md
+    # "latest" → SHORT_TERM.md for the resolved project
     if not selector or selector.lower() == "latest":
-        short_term = project / ".claude" / "context" / "SHORT_TERM.md"
+        pid = target_project_id or resolve_project_id(project)
+        short_term = nagori_sessions_dir(pid) / "SHORT_TERM.md"
         if not short_term.exists():
             print("No current handoff found. Run `/handoff` to create one.", file=sys.stderr)
             return 1
         print(short_term.read_text())
         return 0
 
-    entries = list_sessions(project, limit=200)  # search wide
+    entries = list_sessions(
+        project,
+        limit=200,
+        project_id=target_project_id,
+    )
     entry = resolve_session(entries, selector)
 
     if entry is None:
         print(
             f'No session found matching "{selector}". '
-            "Run `nagori list-sessions` to see available sessions.",
+            "Run `nagori list` to see available sessions.",
             file=sys.stderr,
         )
         return 1
@@ -150,9 +164,17 @@ def cmd_search(args: argparse.Namespace) -> int:
     cwd = Path(args.cwd).resolve()
     project = _find_project(cwd)
     query = " ".join(args.query)
+    all_projects = getattr(args, "all_projects", False)
+    project_id = getattr(args, "project_id", None)
 
-    results = search_archive(project, query, max_results=args.max_results)
-    print(format_results(results, query))
+    results = search_archive(
+        project,
+        query,
+        max_results=args.max_results,
+        all_projects=all_projects,
+        project_id=project_id,
+    )
+    print(format_results(results, query, show_project=all_projects or bool(project_id)))
     return 0
 
 
@@ -267,6 +289,18 @@ def main() -> None:
             "--limit", type=int, default=20,
             help="Max sessions to show (default: 20)",
         )
+        p_list.add_argument(
+            "--all",
+            action="store_true",
+            dest="all_projects",
+            help="List sessions across all projects",
+        )
+        p_list.add_argument(
+            "--project",
+            dest="project_id",
+            metavar="PROJECT_ID",
+            help="List sessions for a specific project ID",
+        )
         p_list.set_defaults(func=cmd_list_sessions)
 
     # show-session (and short alias: load)
@@ -282,6 +316,12 @@ def main() -> None:
             help='Session selector: number, ID prefix, label substring, or "latest" (default)',
         )
         p_show.add_argument("--cwd", default=".", help="Project working directory")
+        p_show.add_argument(
+            "--project",
+            dest="project_id",
+            metavar="PROJECT_ID",
+            help="Load a session from a specific project ID",
+        )
         p_show.set_defaults(func=cmd_show_session)
 
     # search
@@ -305,6 +345,18 @@ def main() -> None:
         default=10,
         dest="max_results",
         help="Maximum number of results to return (default: 10)",
+    )
+    p_search.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_projects",
+        help="Search across all projects",
+    )
+    p_search.add_argument(
+        "--project",
+        dest="project_id",
+        metavar="PROJECT_ID",
+        help="Search a specific project by ID",
     )
     p_search.set_defaults(func=cmd_search)
 

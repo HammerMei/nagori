@@ -92,25 +92,31 @@ def search_archive(
     return results[:max_results]
 
 
-def format_results(results: list[SearchResult], query: str) -> str:
+def format_results(
+    results: list[SearchResult],
+    query: str,
+    show_project: bool = False,
+) -> str:
     """Render search results as human-readable text."""
     if not results:
-        return f'No sessions found matching "{query}".\nRun `/nagori list` to see all sessions.'
+        return f'No sessions found matching "{query}".\nRun `nagori list` to see all sessions.'
 
     lines = [f'Found {len(results)} session(s) matching "{query}":\n']
     for i, r in enumerate(results, 1):
         date_str = r.ended_at.strftime("%Y-%m-%d %H:%M UTC") if r.ended_at else "unknown date"
         short_id = r.session_id[:8]
-        lines.append(f"[{i}] {date_str}  {short_id}  {r.label}  ({r.capture_type})")
+        proj_tag = f"  [{r.project_id}]" if show_project and r.project_id else ""
+        lines.append(f"[{i}] {date_str}  {short_id}  {r.label}  ({r.capture_type}){proj_tag}")
         for snippet in r.snippets[:2]:
             lines.append(f'    > "{snippet}"')
 
     lines.append("")
     if results:
         first = results[0]
-        lines.append(
-            f"Run `nagori load 1` or `nagori load {first.session_id[:8]}` to resume."
-        )
+        load_hint = f"nagori load {first.session_id[:8]}"
+        if show_project and first.project_id:
+            load_hint += f" --project {first.project_id}"
+        lines.append(f"Run `nagori load 1` or `{load_hint}` to resume.")
     return "\n".join(lines)
 
 

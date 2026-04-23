@@ -97,6 +97,51 @@ class TestListSessions:
         entries = list_sessions(project)
         assert entries[0].capture_type == "on-demand"
 
+    def test_project_id_sets_field(self, project: Path, archive_dir: Path) -> None:
+        """When project_id is given, entries have project_id set."""
+        from nagori.utils import resolve_project_id
+        pid = resolve_project_id(project)
+        _make_session(archive_dir, "s1.md")
+        entries = list_sessions(project, project_id=pid)
+        assert entries[0].project_id == pid
+
+    def test_all_projects_aggregates_sessions(self, tmp_path: Path) -> None:
+        """all_projects=True scans all project dirs under NAGORI_ROOT/sessions/."""
+        from unittest.mock import patch
+        from nagori.utils import nagori_sessions_dir
+
+        nagori_home = tmp_path / ".nagori-home"
+        nagori_home.mkdir(exist_ok=True)
+
+        with patch("nagori.utils.NAGORI_ROOT", nagori_home):
+            # Create two separate project session dirs
+            for pid in ("proj-a", "proj-b"):
+                d = nagori_sessions_dir(pid) / "archive"
+                d.mkdir(parents=True)
+                _make_session(d, f"{pid}.md", session_id=pid, ended_at="2026-04-19T10:00:00Z")
+
+            entries = list_sessions(tmp_path, all_projects=True)
+
+        session_ids = {e.session_id for e in entries}
+        assert "proj-a" in session_ids
+        assert "proj-b" in session_ids
+
+    def test_all_projects_sets_project_id_field(self, tmp_path: Path) -> None:
+        """Entries from all_projects=True have project_id populated."""
+        from unittest.mock import patch
+        from nagori.utils import nagori_sessions_dir
+
+        nagori_home = tmp_path / ".nagori-home"
+        nagori_home.mkdir(exist_ok=True)
+
+        with patch("nagori.utils.NAGORI_ROOT", nagori_home):
+            d = nagori_sessions_dir("my-project") / "archive"
+            d.mkdir(parents=True)
+            _make_session(d, "s1.md")
+            entries = list_sessions(tmp_path, all_projects=True)
+
+        assert entries[0].project_id == "my-project"
+
 
 # --- resolve_session ---------------------------------------------------------
 
@@ -174,7 +219,16 @@ class TestFormatList:
         _make_session(archive_dir, "s1.md")
         entries = list_sessions(project)
         out = format_list(entries, project)
-        assert "nagori show-session" in out
+        assert "nagori load" in out
+
+    def test_show_project_includes_project_tag(self, project: Path, archive_dir: Path) -> None:
+        """show_project=True adds [project-id] tag to each line."""
+        from nagori.utils import resolve_project_id
+        pid = resolve_project_id(project)
+        _make_session(archive_dir, "s1.md")
+        entries = list_sessions(project, project_id=pid)
+        out = format_list(entries, project, show_project=True)
+        assert f"[{pid}]" in out
 
     def test_shows_current_handoff_when_present(self, project: Path, archive_dir: Path) -> None:
         _make_session(archive_dir, "s1.md")

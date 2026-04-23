@@ -21,39 +21,72 @@ class SessionEntry:
     label: str
     ended_at: datetime | None
     capture_type: str    # "auto" | "on-demand"
+    project_id: str | None = None   # set when listing across multiple projects
 
 
-def list_sessions(project: Path, limit: int = 20) -> list[SessionEntry]:
+def list_sessions(
+    project: Path,
+    limit: int = 20,
+    all_projects: bool = False,
+    project_id: str | None = None,
+) -> list[SessionEntry]:
     """
     Return sessions from the archive, most recent first.
+
+    - all_projects=True: aggregate across every project in ~/.nagori/sessions/
+    - project_id: list a specific project by ID (overrides project path resolution)
+    - default: resolve project_id from the given project directory
     """
-    from nagori.utils import nagori_sessions_dir, resolve_project_id
-    project_id = resolve_project_id(project)
-    archive_dir = nagori_sessions_dir(project_id) / "archive"
-    if not archive_dir.exists():
-        return []
+    from nagori.utils import NAGORI_ROOT, nagori_sessions_dir, resolve_project_id
+
+    # Build list of (project_id, archive_dir) pairs to scan
+    if all_projects:
+        sessions_root = NAGORI_ROOT / "sessions"
+        if not sessions_root.exists():
+            return []
+        targets = [
+            (d.name, d / "archive")
+            for d in sorted(sessions_root.iterdir())
+            if d.is_dir()
+        ]
+    elif project_id:
+        targets = [(project_id, nagori_sessions_dir(project_id) / "archive")]
+    else:
+        pid = resolve_project_id(project)
+        targets = [(pid, nagori_sessions_dir(pid) / "archive")]
 
     entries: list[SessionEntry] = []
-    for path in sorted(archive_dir.glob("*.md"), reverse=True)[:limit]:
-        try:
-            content = path.read_text(errors="replace")
-        except OSError:
+    for pid, archive_dir in targets:
+        if not archive_dir.exists():
             continue
-        entries.append(SessionEntry(
-            index=0,           # filled below
-            path=path,
-            session_id=_parse_field(content, "Session") or path.stem[:8],
-            label=_parse_field(content, "Label") or path.stem,
-            ended_at=_parse_ended_at(content),
-            capture_type=_parse_field(content, "Type") or "auto",
-        ))
+        for path in sorted(archive_dir.glob("*.md"), reverse=True):
+            try:
+                content = path.read_text(errors="replace")
+            except OSError:
+                continue
+            entries.append(SessionEntry(
+                index=0,           # filled below
+                path=path,
+                session_id=_parse_field(content, "Session") or path.stem[:8],
+                label=_parse_field(content, "Label") or path.stem,
+                ended_at=_parse_ended_at(content),
+                capture_type=_parse_field(content, "Type") or "auto",
+                project_id=pid if (all_projects or project_id) else None,
+            ))
 
+    # Sort all entries by recency, then assign 1-based indices
+    entries.sort(key=lambda e: e.ended_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    entries = entries[:limit]
     for i, e in enumerate(entries, 1):
         e.index = i
     return entries
 
 
-def format_list(entries: list[SessionEntry], project: Path) -> str:
+def format_list(
+    entries: list[SessionEntry],
+    project: Path,
+    show_project: bool = False,
+) -> str:
     """Render session list as human-readable text."""
     if not entries:
         return (
@@ -65,25 +98,29 @@ def format_list(entries: list[SessionEntry], project: Path) -> str:
     for e in entries:
         date_str = e.ended_at.strftime("%Y-%m-%d %H:%M UTC") if e.ended_at else "unknown"
         short_id = e.session_id[:8]
-        lines.append(f"[{e.index:>2}]  {date_str}  {short_id}  {e.label}  ({e.capture_type})")
+        proj_tag = f"  [{e.project_id}]" if show_project and e.project_id else ""
+        lines.append(
+            f"[{e.index:>2}]  {date_str}  {short_id}  {e.label}  ({e.capture_type}){proj_tag}"
+        )
 
     lines.append("")
-    lines.append("Run `nagori show-session <n|session-id|label>` to view a session.")
+    lines.append("Run `nagori load <n|session-id|label>` to view a session.")
 
-    # Append current SHORT_TERM.md status if present
-    from nagori.utils import nagori_sessions_dir, resolve_project_id
-    project_id = resolve_project_id(project)
-    short_term = nagori_sessions_dir(project_id) / "SHORT_TERM.md"
-    if short_term.exists():
-        try:
-            content = short_term.read_text(errors="replace")
-            label = _parse_field(content, "Label") or "handoff"
-            ended_at = _parse_ended_at(content)
-            if ended_at:
-                age = (datetime.now(timezone.utc) - ended_at).total_seconds()
-                lines.append(f"\nCurrent handoff: {label} ({format_age(age)})")
-        except OSError:
-            pass
+    # Append current SHORT_TERM.md status if present (single-project mode only)
+    if not show_project:
+        from nagori.utils import nagori_sessions_dir, resolve_project_id
+        project_id = resolve_project_id(project)
+        short_term = nagori_sessions_dir(project_id) / "SHORT_TERM.md"
+        if short_term.exists():
+            try:
+                content = short_term.read_text(errors="replace")
+                label = _parse_field(content, "Label") or "handoff"
+                ended_at = _parse_ended_at(content)
+                if ended_at:
+                    age = (datetime.now(timezone.utc) - ended_at).total_seconds()
+                    lines.append(f"\nCurrent handoff: {label} ({format_age(age)})")
+            except OSError:
+                pass
 
     return "\n".join(lines)
 

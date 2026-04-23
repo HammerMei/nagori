@@ -200,6 +200,64 @@ class TestSearchArchive:
         assert r.ended_at.year == 2026
         assert len(r.snippets) > 0
 
+    def test_project_id_param_searches_specific_project(self, tmp_path: Path) -> None:
+        """project_id= targets a specific project dir regardless of cwd."""
+        from unittest.mock import patch
+        from nagori.utils import nagori_sessions_dir
+
+        nagori_home = tmp_path / ".nagori-home"
+        nagori_home.mkdir(exist_ok=True)
+
+        with patch("nagori.utils.NAGORI_ROOT", nagori_home):
+            target = nagori_sessions_dir("target-proj") / "archive"
+            target.mkdir(parents=True)
+            _make_session(target, "s1.md", "target-sess", "auth work", "2026-04-19T10:00:00Z", "- auth fix")
+
+            other = nagori_sessions_dir("other-proj") / "archive"
+            other.mkdir(parents=True)
+            _make_session(other, "s2.md", "other-sess", "unrelated", "2026-04-19T10:00:00Z", "- unrelated")
+
+            results = search_archive(tmp_path, "auth", project_id="target-proj")
+
+        assert len(results) == 1
+        assert results[0].session_id == "target-sess"
+
+    def test_all_projects_searches_every_dir(self, tmp_path: Path) -> None:
+        """all_projects=True finds sessions across all projects."""
+        from unittest.mock import patch
+        from nagori.utils import nagori_sessions_dir
+
+        nagori_home = tmp_path / ".nagori-home"
+        nagori_home.mkdir(exist_ok=True)
+
+        with patch("nagori.utils.NAGORI_ROOT", nagori_home):
+            for pid, sid in (("proj-a", "sess-a"), ("proj-b", "sess-b")):
+                d = nagori_sessions_dir(pid) / "archive"
+                d.mkdir(parents=True)
+                _make_session(d, f"{pid}.md", sid, "auth work", "2026-04-19T10:00:00Z", "- auth")
+
+            results = search_archive(tmp_path, "auth", all_projects=True)
+
+        session_ids = {r.session_id for r in results}
+        assert "sess-a" in session_ids
+        assert "sess-b" in session_ids
+
+    def test_all_projects_populates_project_id(self, tmp_path: Path) -> None:
+        """Results from all_projects search have project_id set."""
+        from unittest.mock import patch
+        from nagori.utils import nagori_sessions_dir
+
+        nagori_home = tmp_path / ".nagori-home"
+        nagori_home.mkdir(exist_ok=True)
+
+        with patch("nagori.utils.NAGORI_ROOT", nagori_home):
+            d = nagori_sessions_dir("my-proj") / "archive"
+            d.mkdir(parents=True)
+            _make_session(d, "s1.md", "s1", "auth", "2026-04-19T10:00:00Z", "- auth")
+            results = search_archive(tmp_path, "auth", all_projects=True)
+
+        assert results[0].project_id == "my-proj"
+
 
 # --- format_results ----------------------------------------------------------
 
@@ -244,3 +302,33 @@ class TestFormatResults:
         out = format_results(results, "auth")
         assert "first-id" in out
         assert "nagori load" in out
+
+    def test_show_project_adds_project_tag(self) -> None:
+        """show_project=True appends [project-id] to each result line."""
+        r = SearchResult(
+            path=Path("/fake.md"),
+            session_id="abc123",
+            label="auth work",
+            ended_at=datetime(2026, 4, 19, 16, 0, tzinfo=timezone.utc),
+            capture_type="auto",
+            match_count=1,
+            snippets=[],
+            project_id="my-proj",
+        )
+        out = format_results([r], "auth", show_project=True)
+        assert "[my-proj]" in out
+
+    def test_show_project_load_hint_includes_project_flag(self) -> None:
+        """show_project=True includes --project in the load hint."""
+        r = SearchResult(
+            path=Path("/fake.md"),
+            session_id="abc123ef",
+            label="auth work",
+            ended_at=datetime(2026, 4, 19, 16, 0, tzinfo=timezone.utc),
+            capture_type="auto",
+            match_count=1,
+            snippets=[],
+            project_id="my-proj",
+        )
+        out = format_results([r], "auth", show_project=True)
+        assert "--project my-proj" in out
