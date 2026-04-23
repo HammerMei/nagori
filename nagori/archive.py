@@ -27,7 +27,9 @@ def list_sessions(project: Path, limit: int = 20) -> list[SessionEntry]:
     """
     Return sessions from the archive, most recent first.
     """
-    archive_dir = project / ".claude" / "context" / "archive" / "sessions"
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    archive_dir = nagori_sessions_dir(project_id) / "archive"
     if not archive_dir.exists():
         return []
 
@@ -55,7 +57,7 @@ def format_list(entries: list[SessionEntry], project: Path) -> str:
     """Render session list as human-readable text."""
     if not entries:
         return (
-            "No session archives found in .claude/context/archive/sessions/.\n"
+            "No session archives found.\n"
             "Run `/handoff` to create one."
         )
 
@@ -69,7 +71,9 @@ def format_list(entries: list[SessionEntry], project: Path) -> str:
     lines.append("Run `nagori show-session <n|session-id|label>` to view a session.")
 
     # Append current SHORT_TERM.md status if present
-    short_term = project / ".claude" / "context" / "SHORT_TERM.md"
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    short_term = nagori_sessions_dir(project_id) / "SHORT_TERM.md"
     if short_term.exists():
         try:
             content = short_term.read_text(errors="replace")

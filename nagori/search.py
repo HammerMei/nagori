@@ -25,42 +25,65 @@ class SearchResult:
     capture_type: str          # "auto" | "on-demand"
     match_count: int
     snippets: list[str]        # matching lines (truncated)
+    project_id: str | None = None
 
 
-def search_archive(project: Path, query: str, max_results: int = 10) -> list[SearchResult]:
+def search_archive(
+    project: Path,
+    query: str,
+    max_results: int = 10,
+    all_projects: bool = False,
+    project_id: str | None = None,
+) -> list[SearchResult]:
     """
     Search session archive for files matching `query`.
 
     Returns results sorted by match_count DESC, then ended_at DESC.
     """
-    archive_dir = project / ".claude" / "context" / "archive" / "sessions"
-    if not archive_dir.exists():
-        return []
+    from nagori.utils import NAGORI_ROOT, nagori_sessions_dir, resolve_project_id
+
+    if all_projects:
+        # Search across all project session dirs
+        sessions_root = NAGORI_ROOT / "sessions"
+        if not sessions_root.exists():
+            return []
+        archive_dirs = [d / "archive" for d in sessions_root.iterdir() if d.is_dir()]
+    elif project_id:
+        archive_dirs = [nagori_sessions_dir(project_id) / "archive"]
+    else:
+        pid = resolve_project_id(project)
+        archive_dirs = [nagori_sessions_dir(pid) / "archive"]
 
     terms = _parse_terms(query)
     if not terms:
         return []
 
     results: list[SearchResult] = []
-    for path in sorted(archive_dir.glob("*.md"), reverse=True):
-        try:
-            content = path.read_text(errors="replace")
-        except OSError:
+    for archive_dir in archive_dirs:
+        if not archive_dir.exists():
             continue
+        # Derive the project_id from the archive dir's parent name
+        aid = archive_dir.parent.name
+        for path in sorted(archive_dir.glob("*.md"), reverse=True):
+            try:
+                content = path.read_text(errors="replace")
+            except OSError:
+                continue
 
-        match_count, snippets = _score(content, terms)
-        if match_count == 0:
-            continue
+            match_count, snippets = _score(content, terms)
+            if match_count == 0:
+                continue
 
-        results.append(SearchResult(
-            path=path,
-            session_id=_parse_field(content, "Session") or path.stem[:8],
-            label=_parse_field(content, "Label") or path.stem,
-            ended_at=_parse_ended_at(content),
-            capture_type=_parse_field(content, "Type") or "auto",
-            match_count=match_count,
-            snippets=snippets,
-        ))
+            results.append(SearchResult(
+                path=path,
+                session_id=_parse_field(content, "Session") or path.stem[:8],
+                label=_parse_field(content, "Label") or path.stem,
+                ended_at=_parse_ended_at(content),
+                capture_type=_parse_field(content, "Type") or "auto",
+                match_count=match_count,
+                snippets=snippets,
+                project_id=aid,
+            ))
 
     results.sort(key=lambda r: (
         -r.match_count,

@@ -72,11 +72,15 @@ class TestFormatAge:
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
     (tmp_path / ".claude").mkdir()
-    (tmp_path / ".claude" / "context").mkdir()
+    (tmp_path / ".nagori").mkdir()
     return tmp_path
 
 
 def _write_short_term(project: Path, ended_at: datetime, label: str = "test label") -> None:
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    sessions_dir = nagori_sessions_dir(project_id)
+    sessions_dir.mkdir(parents=True, exist_ok=True)
     ts = ended_at.isoformat(timespec="seconds").replace("+00:00", "Z")
     content = f"""\
 # Nagori — Short-Term Memory
@@ -90,7 +94,7 @@ def _write_short_term(project: Path, ended_at: datetime, label: str = "test labe
 ## Next Steps
 - Continue
 """
-    (project / ".claude" / "context" / "SHORT_TERM.md").write_text(content)
+    (sessions_dir / "SHORT_TERM.md").write_text(content)
 
 
 class TestRunInjectHook:

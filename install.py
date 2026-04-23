@@ -41,11 +41,7 @@ NAGORI_HOOK_INJECT = "nagori inject-context"
 LAUNCHD_LABEL = "ai.nagori.daemon"
 LAUNCHD_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 
-GITIGNORE_ENTRIES = [
-    ".claude/context/registry.json",
-    ".claude/context/registry.lock",
-    ".claude/context/.injected-*",
-]
+GITIGNORE_ENTRIES: list[str] = []  # Nothing to gitignore in Phase 2 (state is in ~/.nagori/)
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +62,7 @@ def install(project: Path | None = None) -> int:
 
     if project:
         steps += [
-            ("context dir", lambda: _init_context_dir(project)),
+            ("project nagori dir", lambda: _init_project_nagori_dir(project)),
             ("skills", lambda: _install_skills(project)),
             ("gitignore", lambda: _update_gitignore(project, add=True)),
         ]
@@ -399,13 +395,20 @@ def _uninstall_skills(project: Path) -> None:
             target.unlink()
 
 
-def _init_context_dir(project: Path) -> None:
-    """Create .claude/context/ and archive/ structure."""
-    context = project / ".claude" / "context"
-    (context / "archive" / "sessions").mkdir(parents=True, exist_ok=True)
-    (context / "archive" / "weekly").mkdir(parents=True, exist_ok=True)
-    (context / "archive" / "monthly").mkdir(parents=True, exist_ok=True)
-    (context / "archive" / "historical").mkdir(parents=True, exist_ok=True)
+def _init_project_nagori_dir(project: Path) -> None:
+    """Create <project>/.nagori/ and write default project config."""
+    from nagori.utils import resolve_project_id, load_global_config
+
+    nagori_dir = project / ".nagori"
+    nagori_dir.mkdir(exist_ok=True)
+
+    config_path = nagori_dir / "config.json"
+    if not config_path.exists():
+        # Derive default project_id from directory name
+        project_id = resolve_project_id(project)
+        config = {"project_id": project_id}
+        config_path.write_text(json.dumps(config, indent=2) + "\n")
+        print(f"    → project_id: {project_id}")
 
 
 def _update_gitignore(project: Path, add: bool) -> None:

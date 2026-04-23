@@ -93,24 +93,35 @@ class TestSettingsReadWrite:
 
 class TestUpdateGitignore:
     def test_adds_entries(self, tmp_path: Path) -> None:
+        # In Phase 2, GITIGNORE_ENTRIES is empty — no entries to add.
+        # _update_gitignore is a no-op when called with add=True and no entries.
         _update_gitignore(tmp_path, add=True)
-        content = (tmp_path / ".gitignore").read_text()
-        for entry in GITIGNORE_ENTRIES:
-            assert entry in content
+        gi = tmp_path / ".gitignore"
+        if GITIGNORE_ENTRIES:
+            content = gi.read_text()
+            for entry in GITIGNORE_ENTRIES:
+                assert entry in content
+        else:
+            # Nothing to write — gitignore should not be created
+            assert not gi.exists()
 
     def test_idempotent_add(self, tmp_path: Path) -> None:
         _update_gitignore(tmp_path, add=True)
         _update_gitignore(tmp_path, add=True)
-        content = (tmp_path / ".gitignore").read_text()
-        for entry in GITIGNORE_ENTRIES:
-            assert content.count(entry) == 1
+        gi = tmp_path / ".gitignore"
+        if GITIGNORE_ENTRIES and gi.exists():
+            content = gi.read_text()
+            for entry in GITIGNORE_ENTRIES:
+                assert content.count(entry) == 1
 
     def test_removes_entries(self, tmp_path: Path) -> None:
         _update_gitignore(tmp_path, add=True)
         _update_gitignore(tmp_path, add=False)
-        content = (tmp_path / ".gitignore").read_text()
-        for entry in GITIGNORE_ENTRIES:
-            assert entry not in content
+        gi = tmp_path / ".gitignore"
+        if gi.exists():
+            content = gi.read_text()
+            for entry in GITIGNORE_ENTRIES:
+                assert entry not in content
 
     def test_preserves_other_entries(self, tmp_path: Path) -> None:
         gi = tmp_path / ".gitignore"

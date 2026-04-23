@@ -33,7 +33,7 @@ MAX_RETRIES = 3
 
 NAGORI_PROMPT = """\
 Output a handoff summary in the EXACT format below — nothing else, no preamble, no closing remarks.
-Your entire response will be saved verbatim as .claude/context/SHORT_TERM.md.
+Your entire response will be saved verbatim as ~/.nagori/sessions/<project-id>/SHORT_TERM.md.
 
 # Nagori — Short-Term Memory
 **Session:** {session_id} | **Ended:** {ended_at} | **Type:** auto | **Label:** <3-5 word description>
@@ -425,8 +425,11 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
     if not content:
         raise RuntimeError("claude --resume produced empty output — no summary written")
 
-    short_term = project / ".claude" / "context" / "SHORT_TERM.md"
-    short_term.parent.mkdir(parents=True, exist_ok=True)
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    sessions_dir = nagori_sessions_dir(project_id)
+    short_term = sessions_dir / "SHORT_TERM.md"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
     short_term.write_text(content + "\n")
 
     # Also save timestamped archive copy
@@ -472,8 +475,11 @@ def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
     if not content:
         raise RuntimeError("opencode run produced empty output — no summary written")
 
-    short_term = project / ".claude" / "context" / "SHORT_TERM.md"
-    short_term.parent.mkdir(parents=True, exist_ok=True)
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    sessions_dir = nagori_sessions_dir(project_id)
+    short_term = sessions_dir / "SHORT_TERM.md"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
     short_term.write_text(content + "\n")
 
     _archive_copy(project, session_id, content)
@@ -506,7 +512,9 @@ def _archive_copy(project: Path, session_id: str, content: str) -> None:
         filename += f"-{label}"
     filename += ".md"
 
-    archive_dir = project / ".claude" / "context" / "archive" / "sessions"
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    archive_dir = nagori_sessions_dir(project_id) / "archive"
     archive_dir.mkdir(parents=True, exist_ok=True)
     (archive_dir / filename).write_text(content + "\n")
     logger.debug("archive copy saved: %s", filename)

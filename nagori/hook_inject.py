@@ -60,7 +60,9 @@ def run_inject_hook(payload: dict) -> int:
         if session_id and _already_injected(project, session_id):
             return 0
 
-        short_term = project / ".claude" / "context" / "SHORT_TERM.md"
+        from nagori.utils import nagori_sessions_dir, resolve_project_id
+        project_id = resolve_project_id(project)
+        short_term = nagori_sessions_dir(project_id) / "SHORT_TERM.md"
         if not short_term.exists():
             return 0
 
@@ -142,8 +144,10 @@ def _is_print_mode() -> bool:
 
 def _injected_marker(project: Path, session_id: str) -> Path:
     """Return path to the per-session injection marker file."""
+    from nagori.utils import nagori_state_dir, resolve_project_id
     safe = session_id.replace("/", "_")[:40]
-    return project / ".claude" / "context" / f".injected-{safe}"
+    project_id = resolve_project_id(project)
+    return nagori_state_dir(project_id) / f".injected-{safe}"
 
 
 def _already_injected(project: Path, session_id: str) -> bool:

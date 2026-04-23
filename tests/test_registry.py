@@ -27,8 +27,9 @@ from nagori.registry import (
 
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
-    """A temporary project directory with .claude/."""
+    """A temporary project directory with .claude/ and .nagori/."""
     (tmp_path / ".claude").mkdir()
+    (tmp_path / ".nagori").mkdir()
     return tmp_path
 
 

@@ -45,12 +45,15 @@ def _make_session(
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
     (tmp_path / ".claude").mkdir()
+    (tmp_path / ".nagori").mkdir()
     return tmp_path
 
 
 @pytest.fixture()
 def archive_dir(project: Path) -> Path:
-    d = project / ".claude" / "context" / "archive" / "sessions"
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    d = nagori_sessions_dir(project_id) / "archive"
     d.mkdir(parents=True)
     return d
 

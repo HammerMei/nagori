@@ -41,12 +41,15 @@ def _make_session(
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
     (tmp_path / ".claude").mkdir()
+    (tmp_path / ".nagori").mkdir()
     return tmp_path
 
 
 @pytest.fixture()
 def archive_dir(project: Path) -> Path:
-    d = project / ".claude" / "context" / "archive" / "sessions"
+    from nagori.utils import nagori_sessions_dir, resolve_project_id
+    project_id = resolve_project_id(project)
+    d = nagori_sessions_dir(project_id) / "archive"
     d.mkdir(parents=True)
     return d
 
@@ -175,13 +178,15 @@ class TestFormatList:
 
     def test_shows_current_handoff_when_present(self, project: Path, archive_dir: Path) -> None:
         _make_session(archive_dir, "s1.md")
-        # Write a SHORT_TERM.md
-        ctx = project / ".claude" / "context"
-        ctx.mkdir(parents=True, exist_ok=True)
+        # Write a SHORT_TERM.md to the new location
+        from nagori.utils import nagori_sessions_dir, resolve_project_id
         from datetime import timezone
+        project_id = resolve_project_id(project)
+        sessions_dir = nagori_sessions_dir(project_id)
+        sessions_dir.mkdir(parents=True, exist_ok=True)
         now = datetime.now(timezone.utc)
         ts = now.isoformat(timespec="seconds").replace("+00:00", "Z")
-        (ctx / "SHORT_TERM.md").write_text(
+        (sessions_dir / "SHORT_TERM.md").write_text(
             f"# Nagori — Short-Term Memory\n"
             f"**Session:** s1 | **Ended:** {ts} | **Type:** auto | **Label:** my label\n"
         )

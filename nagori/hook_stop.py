@@ -52,12 +52,13 @@ def run_stop_hook(payload: dict) -> int:
         project = _find_project(cwd or Path.cwd())
 
         # Only register if nagori is initialized in this project.
-        # The .claude/context/ directory is created by `install.py --project`.
+        # The .nagori/ directory is created by `install.py --project`.
         # Without it, nagori isn't watching this project — skip silently.
-        context_dir = project / ".claude" / "context"
-        if not context_dir.exists():
+        project_nagori_dir = project / ".nagori"
+        if not project_nagori_dir.exists():
             logger.debug(
-                "nagori not initialized in %s — skipping registration", project
+                "nagori not initialized in %s (no .nagori/ dir) — skipping registration",
+                project,
             )
             return 0
 

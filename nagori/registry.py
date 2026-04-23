@@ -32,8 +32,10 @@ LOCK_MAX_HOLD_S = 0.5
 
 
 def registry_dir(project: Path | str) -> Path:
-    """Return the .claude/context/ dir for a project."""
-    return Path(project) / ".claude" / "context"
+    """Return the ~/.nagori/state/<project-id>/ dir for a project."""
+    from nagori.utils import nagori_state_dir, resolve_project_id
+    project_id = resolve_project_id(Path(project))
+    return nagori_state_dir(project_id)
 
 
 def registry_path(project: Path | str) -> Path:

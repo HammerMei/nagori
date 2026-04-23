@@ -15,7 +15,8 @@ from nagori.registry import read
 
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
-    (tmp_path / ".claude" / "context").mkdir(parents=True)
+    (tmp_path / ".claude").mkdir()          # needed for _find_project()
+    (tmp_path / ".nagori").mkdir()          # initialization marker
     return tmp_path
 
 
@@ -41,8 +42,8 @@ class TestRunStopHook:
         assert entry["session_id"] == "s1"
 
     def test_skips_uninitialized_project(self, tmp_path: Path) -> None:
-        """Projects without .claude/context/ should be silently skipped."""
-        (tmp_path / ".claude").mkdir()  # .claude exists but not .claude/context/
+        """Projects without .nagori/ should be silently skipped."""
+        (tmp_path / ".claude").mkdir()  # .claude exists but not .nagori/
         payload = _make_payload(tmp_path)
         result = run_stop_hook(payload)
         assert result == 0

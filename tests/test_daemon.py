@@ -13,7 +13,8 @@ from nagori.registry import read, upsert_active
 
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
-    (tmp_path / ".claude" / "context").mkdir(parents=True)
+    (tmp_path / ".claude").mkdir(parents=True)
+    (tmp_path / ".nagori").mkdir()
     return tmp_path
 
 
