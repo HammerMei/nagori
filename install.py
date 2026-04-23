@@ -146,8 +146,8 @@ def _write_default_config() -> None:
         "short_term_ttl_hours": 24,
         "conversation_turns": 30,
         "auto_inject_mode": "notice",
-        "per_machine_short_term": False,
-        "exclude_patterns": [],
+        "ignore_project_patterns": [],   # e.g. ["/tmp/*", "~/scratch/*"]
+        "project_base_dirs": [],         # e.g. ["~/workspace", "~/work"]
         **existing,
         # Always refresh these machine-specific paths
         "claude_bin_path": claude_bin,

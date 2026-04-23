@@ -50,6 +50,13 @@ def run_inject_hook(payload: dict) -> int:
         cwd = payload.get("cwd", "")
         session_id = payload.get("session_id", "")
         project = _find_project(cwd or Path.cwd())
+
+        # Skip if nagori is not globally installed or this project has opted out.
+        from nagori.utils import is_project_enabled
+        if not is_project_enabled(project):
+            logger.debug("nagori disabled for %s — skipping injection", project)
+            return 0
+
         config = _load_config(project)
 
         mode = config.get("auto_inject_mode", "notice")

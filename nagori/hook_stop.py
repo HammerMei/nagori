@@ -51,15 +51,10 @@ def run_stop_hook(payload: dict) -> int:
 
         project = _find_project(cwd or Path.cwd())
 
-        # Only register if nagori is initialized in this project.
-        # The .nagori/ directory is created by `install.py --project`.
-        # Without it, nagori isn't watching this project — skip silently.
-        project_nagori_dir = project / ".nagori"
-        if not project_nagori_dir.exists():
-            logger.debug(
-                "nagori not initialized in %s (no .nagori/ dir) — skipping registration",
-                project,
-            )
+        # Skip if nagori is not globally installed or this project has opted out.
+        from nagori.utils import is_project_enabled
+        if not is_project_enabled(project):
+            logger.debug("nagori disabled for %s — skipping registration", project)
             return 0
 
         # Update registry entry for this PID

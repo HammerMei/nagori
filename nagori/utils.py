@@ -117,6 +117,39 @@ def nagori_sessions_dir(project_id: str) -> Path:
     return NAGORI_ROOT / "sessions" / project_id
 
 
+def is_project_enabled(project: Path) -> bool:
+    """
+    Return True if nagori should track this project.
+
+    Check order:
+    1. ~/.nagori/ must exist (nagori globally installed) — else False
+    2. Per-project .nagori/config.json → nagori_enabled: false → False
+    3. Global ignore_project_patterns → fnmatch against project path → False
+    4. Default: True (opt-out model — track everything unless told otherwise)
+    """
+    import fnmatch
+
+    project = Path(project).resolve()
+
+    # 1. Nagori must be globally installed
+    if not NAGORI_ROOT.exists():
+        return False
+
+    # 2. Per-project opt-out
+    project_cfg = load_project_config(project)
+    if not project_cfg.get("nagori_enabled", True):
+        return False
+
+    # 3. Global ignore patterns
+    global_cfg = load_global_config()
+    for pattern in global_cfg.get("ignore_project_patterns", []):
+        expanded = str(Path(pattern).expanduser().resolve())
+        if fnmatch.fnmatch(str(project), expanded):
+            return False
+
+    return True
+
+
 def format_age(age_s: float) -> str:
     """Format an age in seconds as a short human-readable string."""
     if age_s < 60:

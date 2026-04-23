@@ -15,8 +15,7 @@ from nagori.registry import read
 
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
-    (tmp_path / ".claude").mkdir()          # needed for _find_project()
-    (tmp_path / ".nagori").mkdir()          # initialization marker
+    (tmp_path / ".claude").mkdir()   # needed for _find_project()
     return tmp_path
 
 
@@ -41,13 +40,42 @@ class TestRunStopHook:
         entry = list(data["active"].values())[0]
         assert entry["session_id"] == "s1"
 
-    def test_skips_uninitialized_project(self, tmp_path: Path) -> None:
-        """Projects without .nagori/ should be silently skipped."""
-        (tmp_path / ".claude").mkdir()  # .claude exists but not .nagori/
-        payload = _make_payload(tmp_path)
-        result = run_stop_hook(payload)
+    def test_registers_without_nagori_dir(self, project: Path) -> None:
+        """Projects without .nagori/ are tracked by default (opt-out model)."""
+        assert not (project / ".nagori").exists()
+        result = run_stop_hook(_make_payload(project))
         assert result == 0
-        data = read(tmp_path)
+        data = read(project)
+        assert len(data["active"]) == 1
+
+    def test_skips_opted_out_project(self, project: Path) -> None:
+        """Projects with nagori_enabled=false in .nagori/config.json are skipped."""
+        (project / ".nagori").mkdir()
+        (project / ".nagori" / "config.json").write_text(
+            '{"nagori_enabled": false}'
+        )
+        result = run_stop_hook(_make_payload(project))
+        assert result == 0
+        data = read(project)
+        assert data["active"] == {}
+
+    def test_skips_when_nagori_not_installed(self, project: Path) -> None:
+        """If ~/.nagori/ doesn't exist, hooks are silently skipped."""
+        with mock.patch("nagori.utils.NAGORI_ROOT", project / "nonexistent-nagori"):
+            result = run_stop_hook(_make_payload(project))
+        assert result == 0
+        data = read(project)
+        assert data["active"] == {}
+
+    def test_skips_ignored_pattern(self, project: Path) -> None:
+        """Projects matching ignore_project_patterns are skipped."""
+        with mock.patch(
+            "nagori.utils.load_global_config",
+            return_value={"ignore_project_patterns": [str(project.parent / "*")]},
+        ):
+            result = run_stop_hook(_make_payload(project))
+        assert result == 0
+        data = read(project)
         assert data["active"] == {}
 
     def test_missing_session_id_is_noop(self, project: Path) -> None:

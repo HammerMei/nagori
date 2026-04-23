@@ -72,7 +72,6 @@ class TestFormatAge:
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
     (tmp_path / ".claude").mkdir()
-    (tmp_path / ".nagori").mkdir()
     return tmp_path
 
 
@@ -215,3 +214,27 @@ class TestRunInjectHook:
         assert result == 0
         captured = capsys.readouterr()
         assert captured.out.strip() != ""
+
+    def test_injects_without_nagori_dir(self, project: Path, capsys) -> None:
+        """Projects without .nagori/ dir are still injected (opt-out model)."""
+        assert not (project / ".nagori").exists()
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() != ""
+
+    def test_skips_opted_out_project(self, project: Path, capsys) -> None:
+        """Projects with nagori_enabled=false must not inject context."""
+        now = datetime.now(timezone.utc)
+        _write_short_term(project, now, "auth refactor done")
+
+        (project / ".nagori").mkdir()
+        (project / ".nagori" / "config.json").write_text('{"nagori_enabled": false}')
+
+        result = run_inject_hook(self._payload(project))
+        assert result == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == ""
