@@ -404,13 +404,13 @@ def _summarize(project: Path, item: dict) -> None:
                 logger.warning("session sync push failed: %s", sync_exc)
 
     except Exception as exc:  # noqa: BLE001
-        logger.error("summarization failed (attempt %d): %s", retry_count + 1, exc)
+        logger.error("summarization failed (attempt %d) session=%s project=%s: %s", retry_count + 1, session_id, project, exc)
         retry_count += 1
         item["retry_count"] = retry_count
 
         if retry_count >= MAX_RETRIES:
             logger.error(
-                "session %s exceeded max retries — moving to DLQ", session_id
+                "session %s project=%s exceeded max retries — moving to DLQ", session_id, project
             )
             move_to_failed(project, item)
         else:
@@ -466,7 +466,7 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
     # Recursion prevention: mark_summarizing() in the caller ensures the Stop
     # hook skips re-registration while this session is being summarized.
 
-    logger.info("summarizing claude-code session %s", session_id)
+    logger.info("summarizing claude-code session %s project=%s", session_id, project)
     result = subprocess.run(
         cmd,
         cwd=str(project),
@@ -521,7 +521,7 @@ def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
         prompt,
     ]
 
-    logger.info("summarizing opencode session %s", session_id)
+    logger.info("summarizing opencode session %s project=%s", session_id, project)
     result = subprocess.run(
         cmd,
         cwd=str(project),
