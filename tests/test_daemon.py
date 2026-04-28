@@ -8,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from nagori.daemon import _is_dead, _dedup_active
+from nagori.daemon import _is_dead, _dedup_active, _resume_cwd
 from nagori.registry import read, upsert_active
 
 
@@ -386,3 +386,71 @@ class TestSummarizeLLMValidation:
         mock_push_pending.assert_called_once()
         requeued = mock_push_pending.call_args[0][1]
         assert requeued["retry_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# _resume_cwd — project-scoped --resume cwd derivation
+# ---------------------------------------------------------------------------
+
+
+class TestResumeCwd:
+    """
+    _resume_cwd derives the cwd for `claude --resume` from transcript_path.
+
+    Claude --resume is project-scoped: it only finds a session if the cwd maps
+    to the same project key as the JSONL.  The JSONL path encodes the original
+    project key, so we reverse it to get the correct cwd.
+    """
+
+    def _item(self, transcript_path: str = "") -> dict:
+        return {"session_id": "abc", "transcript_path": transcript_path}
+
+    def test_returns_fallback_when_no_transcript(self, tmp_path: Path) -> None:
+        result = _resume_cwd(self._item(""), tmp_path)
+        assert result == tmp_path
+
+    def test_returns_fallback_when_no_projects_marker(self, tmp_path: Path) -> None:
+        result = _resume_cwd(self._item("/some/random/path/session.jsonl"), tmp_path)
+        assert result == tmp_path
+
+    def test_returns_fallback_when_key_has_no_leading_dash(self, tmp_path: Path) -> None:
+        transcript = f"/Users/glin/.claude/projects/BADKEY/abc.jsonl"
+        result = _resume_cwd(self._item(transcript), tmp_path)
+        assert result == tmp_path
+
+    def test_derives_correct_cwd_when_dir_exists(self, tmp_path: Path) -> None:
+        # Use a path with NO dashes in any component so the reversal is unambiguous.
+        # We mock Path.is_dir so we don't need an actual filesystem path.
+        target = Path("/Users/glin/workspace/assistant")  # no dashes in any component
+        key = "-Users-glin-workspace-assistant"
+        transcript = f"/Users/glin/.claude/projects/{key}/session.jsonl"
+        with mock.patch.object(Path, "is_dir", lambda self: self == target):
+            result = _resume_cwd(self._item(transcript), Path("/fallback"))
+        assert result == target
+
+    def test_falls_back_when_reversed_dir_missing(self, tmp_path: Path) -> None:
+        # Key that reverses to a non-existent path (is_dir returns False for all)
+        transcript = "/Users/glin/.claude/projects/-does-not-exist-at-all/abc.jsonl"
+        with mock.patch.object(Path, "is_dir", return_value=False):
+            result = _resume_cwd(self._item(transcript), tmp_path)
+        assert result == tmp_path
+
+    def test_real_world_example(self, tmp_path: Path) -> None:
+        """
+        Reproduce the actual bug: session created in /workspace/assistant
+        but registered under /workspace/nagori.
+
+        _resume_cwd must return the assistant path (derived from transcript),
+        NOT the nagori fallback.
+        """
+        # Use clean paths with no dashes so the reversal is unambiguous.
+        assistant_dir = Path("/Users/glin/workspace/assistant")
+        nagori_dir = Path("/Users/glin/workspace/nagori")
+
+        key = "-Users-glin-workspace-assistant"
+        transcript = f"/Users/glin/.claude/projects/{key}/3c314a21-abc.jsonl"
+
+        # Only assistant_dir.is_dir() → True
+        with mock.patch.object(Path, "is_dir", lambda self: self == assistant_dir):
+            result = _resume_cwd(self._item(transcript), nagori_dir)
+        assert result == assistant_dir

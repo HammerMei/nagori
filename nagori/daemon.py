@@ -448,10 +448,69 @@ def _get_claude_bin() -> str:
     return found or "claude"
 
 
+def _resume_cwd(item: dict, fallback: Path) -> Path:
+    """
+    Return the cwd to use for `claude --resume`.
+
+    Claude Code stores sessions under ~/.claude/projects/<project-key>/ where
+    <project-key> = cwd.replace('/', '-').  The --resume lookup is project-scoped:
+    it only finds a session if the cwd maps to the same project key as the JSONL.
+
+    We derive the correct cwd from transcript_path by reversing the encoding.
+    Falls back to the registered project dir if derivation fails or the path
+    doesn't exist (handles project dirs containing dashes in their names).
+    """
+    transcript = item.get("transcript_path", "")
+    if not transcript:
+        return fallback
+
+    # Extract the project key embedded in the transcript path:
+    # ~/.claude/projects/<project-key>/<session-id>.jsonl
+    projects_marker = "/.claude/projects/"
+    idx = transcript.find(projects_marker)
+    if idx == -1:
+        return fallback
+
+    after = transcript[idx + len(projects_marker):]
+    project_key = after.split("/")[0]  # e.g. "-Users-glin-workspace-assistant"
+
+    if not project_key.startswith("-"):
+        return fallback
+
+    # Reverse the Claude encoding: strip leading -, replace - with /
+    # This is unambiguous when directory names contain no dashes.
+    # For names with dashes we check existence and fall back if needed.
+    restored = "/" + project_key[1:].replace("-", "/")
+    restored_path = Path(restored)
+    if restored_path.is_dir():
+        return restored_path
+
+    logger.debug(
+        "could not reverse transcript project key %r → %s (dir missing) — "
+        "falling back to registered project dir",
+        project_key,
+        restored,
+    )
+    return fallback
+
+
 def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
     """Resume the Claude Code session and ask it to write SHORT_TERM.md."""
     session_id = item["session_id"]
     claude_bin = _get_claude_bin()
+
+    # claude --resume is project-scoped: it searches only the project dir
+    # that corresponds to the cwd.  Use the directory derived from
+    # transcript_path (where the JSONL actually lives) rather than the
+    # nagori project dir — they may differ when a session was started in
+    # one project but the Stop hook registered it under another.
+    resume_cwd = _resume_cwd(item, project)
+    if resume_cwd != project:
+        logger.debug(
+            "resume cwd adjusted: %s → %s (derived from transcript_path)",
+            project,
+            resume_cwd,
+        )
 
     cmd = [
         claude_bin,
@@ -469,7 +528,7 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
     logger.info("summarizing claude-code session %s project=%s", session_id, project)
     result = subprocess.run(
         cmd,
-        cwd=str(project),
+        cwd=str(resume_cwd),
         capture_output=True,
         text=True,
         timeout=120,
