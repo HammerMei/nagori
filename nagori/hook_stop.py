@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -60,13 +61,13 @@ def run_stop_hook(payload: dict) -> int:
         # Update registry entry for this PID
         from nagori.registry import upsert_active
 
-        pid = _agent_pid()
+        pid, tool = _detect_agent()
         upsert_active(
             project=project,
             pid=pid,
             session_id=session_id,
             transcript_path=transcript_path,
-            tool="claude-code",
+            tool=tool,
             cwd=cwd or str(project),
         )
 
@@ -111,23 +112,25 @@ def _is_print_mode() -> bool:
         return False
 
 
-def _agent_pid() -> int:
+def _detect_agent() -> tuple[int, str]:
     """
-    Return the PID to register in the registry.
+    Return (pid, tool) for the agent process that owns this session.
 
-    Ideally this is the Claude Code / OpenCode process PID, not the short-lived
-    hook subprocess PID. Using the agent's PID means all Stop hook invocations
-    for the same session share one registry entry, so the daemon only ever
-    creates one pending_summary item per session.
+    pid  — the agent's PID (parent PID when the parent is the agent,
+           our own PID as fallback for indirect invocations via shell)
+    tool — "claude-code" or "opencode"
 
-    Strategy: check if our parent process is the agent (look for "claude" or
-    "opencode" in its command). If yes, return getppid(). Otherwise fall back to
-    getpid() — the deduplication in registry.mark_dead() prevents multiple
-    summarizations even in that case.
+    Strategy: inspect the parent process command.  Match the binary name
+    (first argv token, basename only) to avoid false positives from args
+    or parent-directory names that happen to contain "claude".
+    Claude Code is a Node.js app so we also handle the
+    "node /path/to/claude" wrapper pattern.
+
+    Falls back to (getpid(), "claude-code") when detection is inconclusive.
     """
     ppid = os.getppid()
     if ppid <= 1:
-        return os.getpid()
+        return os.getpid(), "claude-code"
     try:
         result = subprocess.run(
             ["ps", "-p", str(ppid), "-o", "command="],
@@ -135,12 +138,32 @@ def _agent_pid() -> int:
             text=True,
             timeout=2,
         )
-        cmd = result.stdout.strip().lower()
-        if "claude" in cmd or "opencode" in cmd:
-            return ppid
+        cmd = result.stdout.strip()
+        if not cmd:
+            return os.getpid(), "claude-code"
+
+        tokens = cmd.split()
+        binary = Path(tokens[0]).name.lower()
+
+        # OpenCode — native binary, name is exactly "opencode"
+        if re.search(r"\bopencode\b", binary):
+            return ppid, "opencode"
+
+        # Claude Code — direct binary ("claude") or Node.js wrapper ("node …/claude")
+        if re.search(r"\bclaude\b", binary):
+            return ppid, "claude-code"
+        # Node.js wrapper: check if the script path's basename is exactly "claude".
+        # Use exact match (not regex) so "--model claude-3-5-sonnet" style args
+        # don't produce a false positive.
+        if binary in ("node", "node.exe") and any(
+            Path(t).name.lower() == "claude" for t in tokens[1:]
+        ):
+            return ppid, "claude-code"
+
     except (subprocess.TimeoutExpired, OSError, ValueError):
         pass
-    return os.getpid()
+
+    return os.getpid(), "claude-code"
 
 
 def _find_project(cwd: str | Path) -> Path:

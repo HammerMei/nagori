@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 from unittest import mock
+from unittest.mock import MagicMock
 
 import pytest
 
-from nagori.hook_stop import run_stop_hook
+from nagori.hook_stop import run_stop_hook, _detect_agent
 from nagori.registry import read
 
 
@@ -124,3 +125,106 @@ class TestRunStopHook:
         assert result == 0
         data = read(project)
         assert len(data["active"]) == 1
+
+    def test_registers_claude_code_tool(self, project: Path) -> None:
+        """When parent is Claude Code, tool='claude-code' is stored in registry."""
+        with mock.patch("nagori.hook_stop._detect_agent", return_value=(os.getpid(), "claude-code")):
+            run_stop_hook(_make_payload(project))
+        data = read(project)
+        entry = list(data["active"].values())[0]
+        assert entry["tool"] == "claude-code"
+
+    def test_registers_opencode_tool(self, project: Path) -> None:
+        """When parent is OpenCode, tool='opencode' is stored in registry."""
+        with mock.patch("nagori.hook_stop._detect_agent", return_value=(os.getpid(), "opencode")):
+            run_stop_hook(_make_payload(project))
+        data = read(project)
+        entry = list(data["active"].values())[0]
+        assert entry["tool"] == "opencode"
+
+
+class TestDetectAgent:
+    """Tests for _detect_agent() — pid + tool detection from parent process."""
+
+    def _mock_ps(self, cmd_line: str) -> MagicMock:
+        r = MagicMock()
+        r.stdout = cmd_line + "\n"
+        return r
+
+    def test_direct_claude_binary(self) -> None:
+        """Parent is the claude binary directly → claude-code."""
+        with mock.patch("os.getppid", return_value=1234), \
+             mock.patch("subprocess.run", return_value=self._mock_ps("/usr/local/bin/claude")):
+            pid, tool = _detect_agent()
+        assert pid == 1234
+        assert tool == "claude-code"
+
+    def test_node_wrapper_with_claude_arg(self) -> None:
+        """Parent is 'node /path/to/claude' (typical npm install) → claude-code."""
+        with mock.patch("os.getppid", return_value=1234), \
+             mock.patch("subprocess.run", return_value=self._mock_ps(
+                 "/usr/local/bin/node /usr/local/bin/claude --session abc"
+             )):
+            pid, tool = _detect_agent()
+        assert pid == 1234
+        assert tool == "claude-code"
+
+    def test_opencode_binary(self) -> None:
+        """Parent is the opencode binary → opencode."""
+        with mock.patch("os.getppid", return_value=5678), \
+             mock.patch("subprocess.run", return_value=self._mock_ps("/usr/local/bin/opencode run")):
+            pid, tool = _detect_agent()
+        assert pid == 5678
+        assert tool == "opencode"
+
+    def test_unrelated_parent_falls_back(self) -> None:
+        """Parent is an unrelated process → falls back to (getpid(), 'claude-code')."""
+        with mock.patch("os.getppid", return_value=1234), \
+             mock.patch("os.getpid", return_value=9999), \
+             mock.patch("subprocess.run", return_value=self._mock_ps("/bin/bash -c nagori update-registry")):
+            pid, tool = _detect_agent()
+        assert pid == 9999
+        assert tool == "claude-code"
+
+    def test_ppid_too_low_falls_back(self) -> None:
+        """ppid ≤ 1 (init/no parent) → falls back to getpid()."""
+        with mock.patch("os.getppid", return_value=1), \
+             mock.patch("os.getpid", return_value=9999):
+            pid, tool = _detect_agent()
+        assert pid == 9999
+        assert tool == "claude-code"
+
+    def test_ps_timeout_falls_back(self) -> None:
+        """subprocess.TimeoutExpired → graceful fallback."""
+        import subprocess as _sp
+        with mock.patch("os.getppid", return_value=1234), \
+             mock.patch("os.getpid", return_value=9999), \
+             mock.patch("subprocess.run", side_effect=_sp.TimeoutExpired("ps", 2)):
+            pid, tool = _detect_agent()
+        assert pid == 9999
+        assert tool == "claude-code"
+
+    def test_no_false_positive_on_path_with_claude_dirname(self) -> None:
+        """Parent whose path contains 'claude' as a directory name is not misdetected."""
+        # e.g. python running from /home/claude/myapp/
+        with mock.patch("os.getppid", return_value=1234), \
+             mock.patch("os.getpid", return_value=9999), \
+             mock.patch("subprocess.run", return_value=self._mock_ps(
+                 "/home/claude/myapp/venv/bin/python /home/claude/myapp/server.py"
+             )):
+            pid, tool = _detect_agent()
+        # binary is "python", no claude/opencode match → fallback
+        assert pid == 9999
+
+    def test_no_false_positive_model_flag(self) -> None:
+        """'--model claude-3-5-sonnet' in args does not confuse detection."""
+        # node running some other app with --model claude-... arg
+        with mock.patch("os.getppid", return_value=1234), \
+             mock.patch("os.getpid", return_value=9999), \
+             mock.patch("subprocess.run", return_value=self._mock_ps(
+                 "/usr/bin/node /opt/myapp/server.js --model claude-3-5-sonnet"
+             )):
+            pid, tool = _detect_agent()
+        # argv[1] is "server.js", not "claude" → fallback
+        # (node wrapper checks basename of each arg for exact "claude" match)
+        assert pid == 9999

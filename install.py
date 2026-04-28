@@ -9,9 +9,8 @@ install [--global | --project <dir>]
     - Install Python package (pip install -e .)
     - Write default global config to ~/.nagori/config.json
     - Add Stop + UserPromptSubmit hooks to ~/.claude/settings.json (additive)
-    - Register launchd plist (macOS) or systemd unit (Linux) and start daemon
-    - Initialize .claude/context/ in the project (if --project given)
-    - Gitignore registry files
+    - Start the nagori daemon in background
+    - Initialize .nagori/config.json in the project (if --project given)
 
 uninstall [--global | --project <dir>]
     Reverse of install.
@@ -23,12 +22,9 @@ import argparse
 import fcntl
 import json
 import os
-import platform
-import signal
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 NAGORI_HOME = Path.home() / ".nagori"
@@ -38,8 +34,42 @@ DAEMON_SCRIPT = Path(__file__).resolve().parent / "nagori" / "daemon.py"
 NAGORI_HOOK_STOP = "nagori update-registry"
 NAGORI_HOOK_INJECT = "nagori inject-context"
 
-LAUNCHD_LABEL = "ai.nagori.daemon"
-LAUNCHD_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+# OpenCode plugin
+OPENCODE_PLUGINS_DIR = Path.home() / ".config" / "opencode" / "plugins"
+OPENCODE_PLUGIN_FILE = OPENCODE_PLUGINS_DIR / "nagori.ts"
+
+OPENCODE_PLUGIN_CONTENT = """\
+/**
+ * nagori OpenCode plugin
+ *
+ * Registers sessions with nagori on session.idle (equivalent to Claude Code's Stop hook)
+ * and injects context on chat.message (equivalent to UserPromptSubmit hook).
+ *
+ * Installed by: python3 install.py install
+ * Remove with:  python3 install.py uninstall
+ */
+export default async ({ $ }: { $: any }) => ({
+  event: async ({ event }: { event: { type: string; properties: Record<string, string> } }) => {
+    if (event.type === "session.idle") {
+      const { sessionID } = event.properties
+      try {
+        await $`nagori oc-register --session-id ${sessionID} --pid ${process.pid}`
+      } catch (_e) {
+        // Non-fatal — nagori registration failure must not affect OpenCode
+      }
+    }
+  },
+
+  "chat.message": async () => {
+    try {
+      const payload = JSON.stringify({ cwd: process.cwd() })
+      await $`echo ${payload} | nagori inject-context`
+    } catch (_e) {
+      // Non-fatal
+    }
+  },
+})
+"""
 
 GITIGNORE_ENTRIES: list[str] = []  # Nothing to gitignore in Phase 2 (state is in ~/.nagori/)
 
@@ -57,6 +87,7 @@ def install(project: Path | None = None) -> int:
         ("nagori home", _ensure_nagori_home),
         ("global config", _write_default_config),
         ("hooks", _add_hooks_to_settings),
+        ("opencode plugin", _install_opencode_plugin),
         ("daemon", _install_daemon),
     ]
 
@@ -88,6 +119,7 @@ def uninstall(project: Path | None = None) -> int:
     steps: list[tuple[str, object]] = [
         ("daemon", _uninstall_daemon),
         ("hooks", _remove_hooks_from_settings),
+        ("opencode plugin", _uninstall_opencode_plugin),
     ]
 
     if project:
@@ -264,93 +296,40 @@ def _group_contains_nagori(group: dict) -> bool:
     return False
 
 
+def _install_opencode_plugin() -> None:
+    """
+    Write the nagori TypeScript plugin to ~/.config/opencode/plugins/nagori.ts.
+
+    Idempotent — overwrites an existing nagori plugin file.
+    Non-fatal if OpenCode is not installed (plugin dir not required to exist yet).
+    """
+    OPENCODE_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    OPENCODE_PLUGIN_FILE.write_text(OPENCODE_PLUGIN_CONTENT)
+
+
+def _uninstall_opencode_plugin() -> None:
+    """Remove the nagori TypeScript plugin if present."""
+    OPENCODE_PLUGIN_FILE.unlink(missing_ok=True)
+
+
 def _install_daemon() -> None:
-    """Register the daemon with launchd (macOS) or systemd (Linux)."""
-    system = platform.system()
-    if system == "Darwin":
-        _install_launchd()
-    elif system == "Linux":
-        _install_systemd()
-    else:
-        print(f"  ⚠  Daemon auto-start not supported on {system}. Run manually: nagori daemon")
+    """Start the daemon in background using nagori daemon start (cross-platform)."""
+    # Use restart so reinstalls cleanly replace a running daemon.
+    result = subprocess.run(
+        ["nagori", "daemon", "restart"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "nagori daemon start failed")
+    # Print what the start command reported (e.g. "nagori daemon started (pid=12345)")
+    if result.stdout.strip():
+        print(f"    {result.stdout.strip()}")
 
 
 def _uninstall_daemon() -> None:
-    system = platform.system()
-    if system == "Darwin":
-        _uninstall_launchd()
-    elif system == "Linux":
-        _uninstall_systemd()
-
-
-def _install_launchd() -> None:
-    nagori_bin = _find_nagori_bin()
-    plist = _launchd_plist(nagori_bin)
-    LAUNCHD_PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    LAUNCHD_PLIST_PATH.write_text(plist)
-
-    # Force-stop existing daemon if running (kill -9 via bootout)
-    _kill_existing_daemon()
-
-    # Unload then load to register with launchd
-    subprocess.run(
-        ["launchctl", "unload", str(LAUNCHD_PLIST_PATH)],
-        capture_output=True,
-    )
-    subprocess.run(
-        ["launchctl", "load", str(LAUNCHD_PLIST_PATH)],
-        check=True,
-        capture_output=True,
-    )
-
-
-def _kill_existing_daemon() -> None:
-    """Kill the currently running daemon process (if any) before reinstalling."""
-    pid_file = NAGORI_HOME / "daemon.pid"
-    if not pid_file.exists():
-        return
-    try:
-        pid = int(pid_file.read_text().strip())
-        os.kill(pid, signal.SIGTERM)
-        time.sleep(0.5)
-        # Force kill if still alive
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    except (ValueError, ProcessLookupError, OSError):
-        pass
-
-
-def _uninstall_launchd() -> None:
-    if LAUNCHD_PLIST_PATH.exists():
-        subprocess.run(
-            ["launchctl", "unload", str(LAUNCHD_PLIST_PATH)],
-            capture_output=True,
-        )
-        LAUNCHD_PLIST_PATH.unlink(missing_ok=True)
-
-
-def _install_systemd() -> None:
-    nagori_bin = _find_nagori_bin()
-    unit = _systemd_unit(nagori_bin)
-    unit_path = Path.home() / ".config" / "systemd" / "user" / "nagori-daemon.service"
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
-    unit_path.write_text(unit)
-
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "--user", "enable", "--now", "nagori-daemon"], check=True)
-
-
-def _uninstall_systemd() -> None:
-    unit_path = Path.home() / ".config" / "systemd" / "user" / "nagori-daemon.service"
-    if unit_path.exists():
-        subprocess.run(
-            ["systemctl", "--user", "disable", "--now", "nagori-daemon"],
-            capture_output=True,
-        )
-        unit_path.unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+    """Stop the daemon if it is running."""
+    subprocess.run(["nagori", "daemon", "stop"], capture_output=True)
 
 
 def _install_skills(project: Path) -> None:
@@ -472,78 +451,6 @@ def _write_settings(path: Path, data: dict) -> None:
                 raise
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
-
-
-# ---------------------------------------------------------------------------
-# Daemon templates
-# ---------------------------------------------------------------------------
-
-
-def _find_nagori_bin() -> str:
-    """Find the nagori CLI binary path."""
-    result = subprocess.run(
-        ["which", "nagori"], capture_output=True, text=True
-    )
-    if result.returncode == 0:
-        return result.stdout.strip()
-    # Fallback: python -m nagori.cli
-    return f"{sys.executable} -m nagori.cli"
-
-
-def _launchd_plist(nagori_bin: str) -> str:
-    log_dir = NAGORI_HOME / "logs"
-    # Include user PATH so the daemon can resolve `claude`, `opencode`, etc.
-    user_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{LAUNCHD_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{nagori_bin}</string>
-        <string>daemon</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>Crashed</key>
-        <true/>
-    </dict>
-    <key>StandardOutPath</key>
-    <string>{log_dir}/daemon.log</string>
-    <key>StandardErrorPath</key>
-    <string>{log_dir}/daemon.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>NAGORI_LOG_LEVEL</key>
-        <string>INFO</string>
-        <key>PATH</key>
-        <string>{user_path}</string>
-    </dict>
-</dict>
-</plist>
-"""
-
-
-def _systemd_unit(nagori_bin: str) -> str:
-    return f"""[Unit]
-Description=Nagori session monitor daemon
-After=network.target
-
-[Service]
-Type=simple
-ExecStart={nagori_bin} daemon
-Restart=on-failure
-RestartSec=10
-Environment=NAGORI_LOG_LEVEL=INFO
-
-[Install]
-WantedBy=default.target
-"""
 
 
 # ---------------------------------------------------------------------------

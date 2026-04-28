@@ -74,6 +74,12 @@ def cmd_capture_session(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_oc_register(args: argparse.Namespace) -> int:
+    from nagori.hook_opencode import run_oc_register
+
+    return run_oc_register(args.session_id, args.pid)
+
+
 def cmd_stop_hook(args: argparse.Namespace) -> int:
     from nagori.hook_stop import run_stop_hook
 
@@ -97,9 +103,140 @@ def cmd_inject_hook(args: argparse.Namespace) -> int:
 
 
 def cmd_daemon(args: argparse.Namespace) -> int:
+    """Run daemon in foreground (used by launchd/systemd or directly)."""
     from nagori.daemon import run_daemon
 
     return run_daemon()
+
+
+def _daemon_pid_file():
+    from nagori.daemon import DAEMON_PID_FILE
+    return DAEMON_PID_FILE
+
+
+def _read_daemon_pid() -> int | None:
+    pid_file = _daemon_pid_file()
+    if not pid_file.exists():
+        return None
+    try:
+        return int(pid_file.read_text().strip())
+    except (ValueError, OSError):
+        return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # process exists, we just can't signal it
+
+
+def _nagori_cmd() -> list[str]:
+    """Return a command list to invoke 'nagori' (cross-platform)."""
+    import shutil
+    bin_path = shutil.which("nagori")
+    if bin_path:
+        return [bin_path]
+    # Fallback: run as module (always works when installed via pip install -e .)
+    return [sys.executable, "-m", "nagori.cli"]
+
+
+def cmd_daemon_start(args: argparse.Namespace) -> int:
+    import subprocess
+    import time
+
+    pid = _read_daemon_pid()
+    if pid and _is_pid_alive(pid):
+        print(f"nagori daemon is already running (pid={pid})")
+        return 0
+
+    log_path = Path.home() / ".nagori" / "daemon.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = open(log_path, "a")  # noqa: WPS515 — intentionally kept open for Popen
+
+    cmd = _nagori_cmd() + ["daemon"]
+    # Force INFO level in the daemon subprocess so all activity is logged.
+    # The parent process (hooks) may run at WARNING, but the daemon needs INFO.
+    daemon_env = {**os.environ, "NAGORI_LOG_LEVEL": "INFO"}
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=log_file,
+        stderr=log_file,
+        start_new_session=True,  # detach from terminal, cross-platform
+        env=daemon_env,
+    )
+    log_file.close()
+
+    # Wait up to 2s for the daemon to write its PID file
+    for _ in range(20):
+        time.sleep(0.1)
+        pid = _read_daemon_pid()
+        if pid and _is_pid_alive(pid):
+            print(f"nagori daemon started (pid={pid})")
+            return 0
+
+    print(
+        "nagori daemon may have failed to start — "
+        f"check logs or run `nagori daemon` directly",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def cmd_daemon_stop(args: argparse.Namespace) -> int:
+    import signal
+    import time
+
+    pid = _read_daemon_pid()
+    if not pid or not _is_pid_alive(pid):
+        print("nagori daemon is not running")
+        return 0
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        print("nagori daemon is not running")
+        return 0
+
+    # Wait up to 5s for clean shutdown
+    for _ in range(50):
+        time.sleep(0.1)
+        if not _is_pid_alive(pid):
+            print(f"nagori daemon stopped (was pid={pid})")
+            return 0
+
+    print(
+        f"Daemon (pid={pid}) did not stop within 5s — "
+        "try `kill -9 <pid>` manually",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def cmd_daemon_restart(args: argparse.Namespace) -> int:
+    rc = cmd_daemon_stop(args)
+    if rc != 0:
+        return rc
+    return cmd_daemon_start(args)
+
+
+def cmd_daemon_status(args: argparse.Namespace) -> int:
+    pid = _read_daemon_pid()
+    pid_file = _daemon_pid_file()
+
+    if not pid:
+        print("nagori daemon: not running (no PID file)")
+        return 0
+
+    if _is_pid_alive(pid):
+        print(f"nagori daemon: running (pid={pid})")
+    else:
+        print(f"nagori daemon: not running (stale PID file: {pid_file})")
+    return 0
 
 
 def cmd_list_sessions(args: argparse.Namespace) -> int:
@@ -234,10 +371,90 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_setup(args: argparse.Namespace) -> int:
+    from nagori.sync import setup_sync
+
+    try:
+        setup_sync(args.remote)
+        print(f"✅ Sync configured — remote: {args.remote}")
+        print("Sessions will be pushed after each summarization.")
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_sync_clone(args: argparse.Namespace) -> int:
+    from nagori.sync import clone_sync
+
+    try:
+        clone_sync(args.remote)
+        print(f"✅ Sessions cloned from {args.remote}")
+        print("Sync enabled — sessions will be pushed after each summarization.")
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_sync_enable(args: argparse.Namespace) -> int:
+    from nagori.sync import enable_sync, get_sync_config
+
+    cfg = get_sync_config()
+    if not cfg["remote"]:
+        print(
+            "No remote configured. Run `nagori sync setup --remote <url>` first.",
+            file=sys.stderr,
+        )
+        return 1
+    enable_sync()
+    print(f"✅ Sync enabled — remote: {cfg['remote']}")
+    return 0
+
+
+def cmd_sync_disable(args: argparse.Namespace) -> int:
+    from nagori.sync import disable_sync
+
+    disable_sync()
+    print("Sync disabled. Sessions will no longer be pushed or pulled automatically.")
+    return 0
+
+
+def cmd_sync_suppress(args: argparse.Namespace) -> int:
+    from nagori.sync import suppress_warnings
+
+    try:
+        until = suppress_warnings(args.duration)
+        print(
+            f"Sync failure warnings suppressed until "
+            f"{until.strftime('%Y-%m-%d %H:%M UTC')}."
+        )
+        return 0
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_sync_unsuppress(args: argparse.Namespace) -> int:
+    from nagori.sync import unsuppress_warnings
+
+    unsuppress_warnings()
+    print("Warning suppression cleared — sync failure warnings will resume.")
+    return 0
+
+
+def cmd_sync_status(args: argparse.Namespace) -> int:
+    from nagori.sync import sync_status_text
+
+    print(sync_status_text())
+    return 0
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("NAGORI_LOG_LEVEL", "WARNING"),
-        format="%(levelname)s %(name)s: %(message)s",
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
     )
 
     parser = argparse.ArgumentParser(
@@ -270,6 +487,25 @@ def main() -> None:
     )
     p_capture.set_defaults(func=cmd_capture_session)
 
+    # oc-register — OpenCode session registration (called by TypeScript plugin)
+    p_oc = subparsers.add_parser(
+        "oc-register",
+        help="Register an OpenCode session (called by the OpenCode plugin on session.idle)",
+    )
+    p_oc.add_argument(
+        "--session-id",
+        required=True,
+        dest="session_id",
+        help="OpenCode session ID",
+    )
+    p_oc.add_argument(
+        "--pid",
+        required=True,
+        type=int,
+        help="OpenCode process PID",
+    )
+    p_oc.set_defaults(func=cmd_oc_register)
+
     # stop-hook (also aliased as update-registry per spec §11)
     for cmd_name in ("stop-hook", "update-registry"):
         p_stop = subparsers.add_parser(
@@ -286,12 +522,30 @@ def main() -> None:
         )
         p_inject.set_defaults(func=cmd_inject_hook)
 
-    # daemon
+    # daemon (subcommand group)
     p_daemon = subparsers.add_parser(
         "daemon",
-        help="Run the process monitor daemon",
+        help="Manage the process monitor daemon",
     )
+    # Default (no subcommand): run in foreground — preserves launchd/systemd compatibility
     p_daemon.set_defaults(func=cmd_daemon)
+    daemon_sub = p_daemon.add_subparsers(dest="daemon_command")
+
+    daemon_sub.add_parser(
+        "start", help="Start daemon in background"
+    ).set_defaults(func=cmd_daemon_start)
+
+    daemon_sub.add_parser(
+        "stop", help="Stop running daemon"
+    ).set_defaults(func=cmd_daemon_stop)
+
+    daemon_sub.add_parser(
+        "restart", help="Restart daemon"
+    ).set_defaults(func=cmd_daemon_restart)
+
+    daemon_sub.add_parser(
+        "status", help="Show daemon status"
+    ).set_defaults(func=cmd_daemon_status)
 
     # list-sessions (and short alias: list)
     for cmd_name in ("list-sessions", "list"):
@@ -402,6 +656,62 @@ def main() -> None:
         help="Project working directory (default: current dir)",
     )
     p_status.set_defaults(func=cmd_status)
+
+    # sync
+    p_sync = subparsers.add_parser(
+        "sync",
+        help="Manage git-based session sync across machines",
+    )
+    sync_sub = p_sync.add_subparsers(dest="sync_command", required=True)
+
+    # sync setup --remote <url>
+    p_sync_setup = sync_sub.add_parser(
+        "setup",
+        help="Initialize ~/.nagori/sessions/ as a git repo and push to remote",
+    )
+    p_sync_setup.add_argument("--remote", required=True, help="Git remote URL")
+    p_sync_setup.set_defaults(func=cmd_sync_setup)
+
+    # sync clone --remote <url>
+    p_sync_clone = sync_sub.add_parser(
+        "clone",
+        help="Clone a remote sessions repo into ~/.nagori/sessions/",
+    )
+    p_sync_clone.add_argument("--remote", required=True, help="Git remote URL")
+    p_sync_clone.set_defaults(func=cmd_sync_clone)
+
+    # sync enable
+    sync_sub.add_parser("enable", help="Enable session sync").set_defaults(
+        func=cmd_sync_enable
+    )
+
+    # sync disable
+    sync_sub.add_parser("disable", help="Disable session sync").set_defaults(
+        func=cmd_sync_disable
+    )
+
+    # sync suppress <duration>
+    p_sync_suppress = sync_sub.add_parser(
+        "suppress",
+        help="Suppress sync failure warnings for a duration (e.g. 24h, 7d)",
+    )
+    p_sync_suppress.add_argument(
+        "duration",
+        help="Duration to suppress warnings (e.g. 24h, 7d, 30m)",
+    )
+    p_sync_suppress.set_defaults(func=cmd_sync_suppress)
+
+    # sync unsuppress
+    sync_sub.add_parser(
+        "unsuppress", help="Clear warning suppression"
+    ).set_defaults(func=cmd_sync_unsuppress)
+
+    # sync status
+    sync_sub.add_parser("status", help="Show sync config and recent failures").set_defaults(
+        func=cmd_sync_status
+    )
+
+    p_sync.set_defaults(func=lambda a: p_sync.print_help())
 
     args = parser.parse_args()
     sys.exit(args.func(args))

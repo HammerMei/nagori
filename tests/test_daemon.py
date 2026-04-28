@@ -2,6 +2,7 @@
 Tests for nagori.daemon — _is_dead guards, _dedup_active, and related helpers.
 """
 
+import subprocess
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,119 @@ def project(tmp_path: Path) -> Path:
     (tmp_path / ".claude").mkdir(parents=True)
     (tmp_path / ".nagori").mkdir()
     return tmp_path
+
+
+class TestPromptFormat:
+    """
+    Issue #10 follow-up: str.format() does NOT re-parse substituted values,
+    so braces inside session_id / ended_at / project path are safe as-is.
+    """
+
+    @pytest.fixture()
+    def project(self, tmp_path: Path) -> Path:
+        (tmp_path / ".claude").mkdir(parents=True)
+        return tmp_path
+
+    def _pending_item(self, session_id: str = "abc-123", ended_at: str = "2026-04-23T10:00:00Z") -> dict:
+        return {
+            "session_id": session_id,
+            "transcript_path": "/fake/transcript.jsonl",
+            "project": "/fake/project",
+            "tool": "claude-code",
+            "ended_at": ended_at,
+            "retry_count": 0,
+        }
+
+    def test_session_id_with_braces_does_not_raise(self, project: Path) -> None:
+        """Braces in session_id pass through str.format() literally — no KeyError."""
+        item = self._pending_item(session_id="abc{broken}123")
+        with mock.patch("nagori.daemon._summarize_claude_code") as mock_summ, \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.sync.is_sync_active", return_value=False):
+            from nagori.daemon import _summarize
+            _summarize(project, item)
+        mock_summ.assert_called_once()
+
+    def test_ended_at_with_braces_does_not_raise(self, project: Path) -> None:
+        """Braces in ended_at pass through str.format() literally — no KeyError."""
+        item = self._pending_item(ended_at="{bad-timestamp}")
+        with mock.patch("nagori.daemon._summarize_claude_code") as mock_summ, \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.sync.is_sync_active", return_value=False):
+            from nagori.daemon import _summarize
+            _summarize(project, item)
+        mock_summ.assert_called_once()
+
+    def test_prompt_contains_original_values_unchanged(self, project: Path) -> None:
+        """Values with braces appear unchanged (not double-escaped) in the prompt."""
+        item = self._pending_item(session_id="id{x}1", ended_at="{ts}")
+        captured: list[str] = []
+
+        def capture(proj, it, prompt):
+            captured.append(prompt)
+
+        with mock.patch("nagori.daemon._summarize_claude_code", side_effect=capture), \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.sync.is_sync_active", return_value=False):
+            from nagori.daemon import _summarize
+            _summarize(project, item)
+
+        assert captured
+        # Original values appear as-is — not corrupted to {{x}} or similar
+        assert "id{x}1" in captured[0]
+        assert "{ts}" in captured[0]
+
+
+class TestEnsureSingleton:
+    """Bug #1 — _ensure_singleton handles PermissionError / stale PID / corrupt file."""
+
+    @pytest.fixture()
+    def pid_file(self, tmp_path: Path):
+        """Patch DAEMON_PID_FILE to a temp path so tests don't touch ~/.nagori/."""
+        pid_path = tmp_path / "daemon.pid"
+        with mock.patch("nagori.daemon.DAEMON_PID_FILE", pid_path):
+            yield pid_path
+
+    def test_no_pid_file_proceeds(self, pid_file: Path) -> None:
+        """When no PID file exists, _ensure_singleton returns without calling sys.exit."""
+        from nagori.daemon import _ensure_singleton
+        _ensure_singleton()  # must not raise or exit
+
+    def test_stale_pid_file_proceeds(self, pid_file: Path) -> None:
+        """Stale PID (ProcessLookupError from os.kill) → unlink + re-claim → proceeds."""
+        pid_file.write_text("999999")
+        from nagori.daemon import _ensure_singleton
+        with mock.patch("os.kill", side_effect=ProcessLookupError):
+            _ensure_singleton()  # should not sys.exit
+        # After handling stale PID, the file should still exist (re-claimed)
+        assert pid_file.exists()
+
+    def test_running_daemon_exits_0(self, pid_file: Path) -> None:
+        """Live PID (os.kill succeeds) → sys.exit(0) so the new process yields."""
+        pid_file.write_text("1234")
+        from nagori.daemon import _ensure_singleton
+        with mock.patch("os.kill", return_value=None), \
+             pytest.raises(SystemExit) as exc_info:
+            _ensure_singleton()
+        assert exc_info.value.code == 0
+
+    def test_different_user_daemon_exits_1(self, pid_file: Path) -> None:
+        """Bug #1 — PermissionError (process owned by different user) → sys.exit(1)."""
+        pid_file.write_text("1234")
+        from nagori.daemon import _ensure_singleton
+        with mock.patch("os.kill", side_effect=PermissionError), \
+             pytest.raises(SystemExit) as exc_info:
+            _ensure_singleton()
+        assert exc_info.value.code == 1
+
+    def test_corrupt_pid_file_proceeds(self, pid_file: Path) -> None:
+        """PID file contains non-integer content → ValueError → daemon proceeds."""
+        pid_file.write_text("not-a-pid\n")
+        from nagori.daemon import _ensure_singleton
+        _ensure_singleton()  # must not raise or exit
 
 
 class TestIsDead:
@@ -81,3 +195,194 @@ class TestDedupActive:
         _dedup_active(project)  # should not raise
         data = read(project)
         assert data["active"] == {}
+
+
+class TestSummarizeSync:
+    """Tests for the sync push path inside _summarize()."""
+
+    @pytest.fixture()
+    def summarize_project(self, tmp_path: Path) -> Path:
+        (tmp_path / ".claude").mkdir(parents=True)
+        return tmp_path
+
+    def _pending_item(self) -> dict:
+        return {
+            "session_id": "abc-123",
+            "transcript_path": "/fake/transcript.jsonl",
+            "project": "/fake/project",
+            "tool": "claude-code",
+            "ended_at": "2026-04-23T10:00:00Z",
+            "retry_count": 0,
+        }
+
+    def _run_summarize(self, project, item, sync_active=False, push_raises=None):
+        from nagori.daemon import _summarize
+
+        # mark_summarizing/unmark_summarizing are imported locally inside _summarize,
+        # so mock them at the registry source.
+        push_patch = (
+            mock.patch("nagori.sync.sync_push", side_effect=push_raises)
+            if push_raises
+            else mock.patch("nagori.sync.sync_push")
+        )
+        with mock.patch("nagori.daemon._summarize_claude_code"), \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.sync.is_sync_active", return_value=sync_active), \
+             push_patch as mock_push, \
+             mock.patch("nagori.sync.record_sync_failure") as mock_record, \
+             mock.patch("nagori.sync.clear_sync_failures") as mock_clear:
+            _summarize(project, item)
+            return mock_push, mock_record, mock_clear
+
+    def test_sync_push_called_after_success(self, summarize_project: Path) -> None:
+        """Successful summarization triggers sync_push when sync is active."""
+        mock_push, _, _ = self._run_summarize(
+            summarize_project, self._pending_item(), sync_active=True
+        )
+        mock_push.assert_called_once()
+
+    def test_sync_push_not_called_when_inactive(self, summarize_project: Path) -> None:
+        """When sync is not active, sync_push must not be called."""
+        mock_push, _, _ = self._run_summarize(
+            summarize_project, self._pending_item(), sync_active=False
+        )
+        mock_push.assert_not_called()
+
+    def test_sync_clear_called_on_push_success(self, summarize_project: Path) -> None:
+        """Successful push clears the failure log."""
+        _, _, mock_clear = self._run_summarize(
+            summarize_project, self._pending_item(), sync_active=True
+        )
+        mock_clear.assert_called_once()
+
+    def test_sync_failure_recorded_on_push_error(self, summarize_project: Path) -> None:
+        """When sync_push raises, the failure is recorded and summarization still succeeds."""
+        mock_push, mock_record, mock_clear = self._run_summarize(
+            summarize_project,
+            self._pending_item(),
+            sync_active=True,
+            push_raises=RuntimeError("network unreachable"),
+        )
+        mock_push.assert_called_once()
+        mock_record.assert_called_once()
+        assert "network unreachable" in str(mock_record.call_args)
+        mock_clear.assert_not_called()
+
+    def test_sync_not_called_on_summarization_failure(self, summarize_project: Path) -> None:
+        """When summarization itself fails, sync_push must not be called."""
+        from nagori.daemon import _summarize
+
+        item = self._pending_item()
+        with mock.patch("nagori.daemon._summarize_claude_code",
+                        side_effect=RuntimeError("claude not found")), \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.registry.push_pending"), \
+             mock.patch("nagori.sync.is_sync_active", return_value=True), \
+             mock.patch("nagori.sync.sync_push") as mock_push:
+            _summarize(summarize_project, item)
+
+        mock_push.assert_not_called()
+
+
+class TestSummarizeLLMValidation:
+    """Bug #3 — validate LLM stdout before writing SHORT_TERM.md."""
+
+    @pytest.fixture()
+    def project(self, tmp_path: Path) -> Path:
+        (tmp_path / ".claude").mkdir(parents=True)
+        return tmp_path
+
+    def _item(self) -> dict:
+        return {
+            "session_id": "abc-123",
+            "transcript_path": "/fake/transcript.jsonl",
+            "project": "/fake/project",
+            "tool": "claude-code",
+            "ended_at": "2026-04-23T10:00:00Z",
+            "retry_count": 0,
+        }
+
+    def _mock_result(self, stdout: str, returncode: int = 0) -> mock.MagicMock:
+        r = mock.MagicMock()
+        r.returncode = returncode
+        r.stdout = stdout
+        r.stderr = ""
+        return r
+
+    def test_valid_content_written_to_short_term(self, project: Path) -> None:
+        """Valid output (starts with '# Nagori') is written to SHORT_TERM.md."""
+        from nagori.daemon import _summarize_claude_code
+
+        valid_content = (
+            "# Nagori — Short-Term Memory\n"
+            "**Session:** abc-123 | **Ended:** 2026-04-23T10:00:00Z | "
+            "**Type:** auto | **Label:** test session\n"
+        )
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run", return_value=self._mock_result(valid_content)):
+            _summarize_claude_code(project, self._item(), "prompt")
+
+        from nagori.utils import nagori_sessions_dir, resolve_project_id
+        short_term = nagori_sessions_dir(resolve_project_id(project)) / "SHORT_TERM.md"
+        assert short_term.exists()
+        assert short_term.read_text().startswith("# Nagori")
+
+    def test_empty_content_raises(self, project: Path) -> None:
+        """Empty LLM output raises RuntimeError — no file written."""
+        from nagori.daemon import _summarize_claude_code
+
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run", return_value=self._mock_result("")), \
+             pytest.raises(RuntimeError, match="empty output"):
+            _summarize_claude_code(project, self._item(), "prompt")
+
+    def test_non_nagori_content_raises_for_claude_code(self, project: Path) -> None:
+        """Bug #3 — content not starting with '# Nagori' raises RuntimeError."""
+        from nagori.daemon import _summarize_claude_code
+
+        garbage = "Sure! Here's your summary:\n\n## Recent Conversation\n- did stuff"
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run", return_value=self._mock_result(garbage)), \
+             pytest.raises(RuntimeError, match="doesn't look like a nagori summary"):
+            _summarize_claude_code(project, self._item(), "prompt")
+
+    def test_non_nagori_content_raises_for_opencode(self, project: Path) -> None:
+        """Bug #3 (opencode path) — same validation applies."""
+        from nagori.daemon import _summarize_opencode
+
+        item = {**self._item(), "tool": "opencode"}
+        garbage = "Here is the handoff summary you requested."
+        with mock.patch("subprocess.run", return_value=self._mock_result(garbage)), \
+             pytest.raises(RuntimeError, match="doesn't look like a nagori summary"):
+            _summarize_opencode(project, item, "prompt")
+
+    def test_non_zero_exit_raises(self, project: Path) -> None:
+        """Non-zero claude exit code raises RuntimeError regardless of stdout."""
+        from nagori.daemon import _summarize_claude_code
+
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run",
+                        return_value=self._mock_result("# Nagori …", returncode=1)), \
+             pytest.raises(RuntimeError, match="exit 1"):
+            _summarize_claude_code(project, self._item(), "prompt")
+
+    def test_bad_output_causes_retry_in_summarize(self, project: Path) -> None:
+        """When LLM validation fails, _summarize re-queues for retry."""
+        from nagori.daemon import _summarize
+
+        item = self._item()
+        garbage_result = self._mock_result("Oops, I forgot the format.")
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run", return_value=garbage_result), \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.registry.push_pending") as mock_push_pending, \
+             mock.patch("nagori.sync.is_sync_active", return_value=False):
+            _summarize(project, item)
+
+        # Should be re-queued (retry_count 0 < MAX_RETRIES 3)
+        mock_push_pending.assert_called_once()
+        requeued = mock_push_pending.call_args[0][1]
+        assert requeued["retry_count"] == 1

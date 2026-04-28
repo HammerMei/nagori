@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -67,8 +68,35 @@ def run_inject_hook(payload: dict) -> int:
         if session_id and _already_injected(project, session_id):
             return 0
 
+        # Sweep stale injection markers so they don't accumulate indefinitely.
+        # Run opportunistically here (once per new session) — cheap because the
+        # marker directory is typically small and the glob is local.
+        _sweep_injected_markers(project, config)
+
         from nagori.utils import nagori_sessions_dir, resolve_project_id
         project_id = resolve_project_id(project)
+
+        # Pull latest sessions from remote before reading SHORT_TERM.md.
+        # Fire-and-forget: do not block the inject hook on network I/O.
+        from nagori.sync import (
+            is_sync_active,
+            sync_pull,
+            record_sync_failure,
+            get_recent_failures,
+            is_sync_suppressed,
+        )
+        if is_sync_active():
+            import threading
+
+            def _pull_bg() -> None:
+                try:
+                    sync_pull()
+                except Exception as pull_exc:  # noqa: BLE001
+                    record_sync_failure(str(pull_exc), operation="pull")
+                    logger.warning("session sync pull failed: %s", pull_exc)
+
+            threading.Thread(target=_pull_bg, daemon=True).start()
+
         short_term = nagori_sessions_dir(project_id) / "SHORT_TERM.md"
         if not short_term.exists():
             return 0
@@ -108,6 +136,18 @@ def run_inject_hook(payload: dict) -> int:
         # Mark this session as injected so subsequent prompts are skipped.
         if session_id:
             _mark_injected(project, session_id)
+
+        # Append sync failure warning to notice if failures exist and not suppressed.
+        sync_failures = get_recent_failures(max_count=1)
+        if sync_failures and not is_sync_suppressed():
+            last_err = sync_failures[0].get("error", "unknown error")[:100]
+            failure_count = len(get_recent_failures(max_count=20))
+            notice = (
+                notice
+                + f"\n⚠️  nagori sync: {failure_count} recent failure(s). "
+                f"Last: {last_err}. "
+                "Run `nagori sync status` or `nagori sync suppress 24h` to silence."
+            )
 
         # Output injection for the hook framework to pick up.
         # - additionalContext: injected into Claude's context (Claude sees the handoff)
@@ -182,6 +222,30 @@ def _find_project(cwd: str | Path) -> Path:
             break
         current = parent
     return cwd
+
+
+def _sweep_injected_markers(project: Path, config: dict) -> None:
+    """
+    Remove injection marker files older than short_term_ttl_hours.
+
+    Markers are created by _mark_injected() — one per session_id — and never
+    explicitly deleted.  Without a sweep they accumulate indefinitely on
+    long-lived projects.  We sweep opportunistically on each new injection
+    (i.e. first prompt of a new session) so the overhead is minimal.
+    """
+    from nagori.utils import nagori_state_dir, resolve_project_id
+    state_dir = nagori_state_dir(resolve_project_id(project))
+    if not state_dir.exists():
+        return
+    ttl_hours = config.get("short_term_ttl_hours", 24)
+    cutoff = time.time() - ttl_hours * 3600
+    for marker in state_dir.glob(".injected-*"):
+        try:
+            if marker.stat().st_mtime < cutoff:
+                marker.unlink(missing_ok=True)
+                logger.debug("swept stale injection marker: %s", marker.name)
+        except OSError:
+            pass
 
 
 def _load_config(project: Path) -> dict:

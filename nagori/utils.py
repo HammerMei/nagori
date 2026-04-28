@@ -45,13 +45,29 @@ def slugify(text: str) -> str:
     return text or "unknown"
 
 
+# Process-lifetime cache for global config.  Keyed on NAGORI_ROOT so tests
+# that patch the root to a different tmp dir automatically get a fresh read.
+_global_config_cache: tuple | None = None  # (NAGORI_ROOT, dict)
+
+
 def load_global_config() -> dict:
-    """Load ~/.nagori/config.json. Returns {} if missing or malformed."""
+    """Load ~/.nagori/config.json.  Returns {} if missing or malformed.
+
+    Result is cached for the lifetime of the process (per NAGORI_ROOT path).
+    Hook invocations are short-lived single-process runs so the cache never
+    goes stale in production.  Tests that patch NAGORI_ROOT get a fresh read
+    automatically because the cache key changes.
+    """
+    global _global_config_cache
+    if _global_config_cache is not None and _global_config_cache[0] == NAGORI_ROOT:
+        return _global_config_cache[1]
     cfg_path = NAGORI_ROOT / "config.json"
     try:
-        return json.loads(cfg_path.read_text())
+        result = json.loads(cfg_path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        result = {}
+    _global_config_cache = (NAGORI_ROOT, result)
+    return result
 
 
 def load_project_config(project: Path) -> dict:
@@ -73,9 +89,16 @@ def resolve_project_id(
 
     Priority order:
     1. Per-project .nagori/config.json → project_id  (explicit override)
-    2. project_base_dirs match         → relative path slug
-    3. Basename of project directory   → simple, human-readable (default)
-    4. Slugified full path             → ultimate fallback
+    2. project_base_dirs match         → relative path slug  (e.g. "myapp")
+    3. Relative-to-home path slug      → collision-safe default (e.g. "workspace-myapp")
+    4. Slugified full path             → ultimate fallback for outside-home projects
+
+    Step 3 replaces the old bare-basename default to prevent two projects with the
+    same directory name (e.g. ~/work/myapp and ~/personal/myapp) from silently
+    sharing the same session state and SHORT_TERM.md.
+
+    Migration note: if you relied on the old basename IDs and want to preserve them,
+    set project_id explicitly in <project>/.nagori/config.json.
     """
     project = Path(project).resolve()
 
@@ -88,7 +111,7 @@ def resolve_project_id(
     if "project_id" in project_config:
         return project_config["project_id"]
 
-    # 2. project_base_dirs match → use relative path slug
+    # 2. project_base_dirs match → relative path slug
     for base_str in global_config.get("project_base_dirs", []):
         base = Path(base_str).expanduser().resolve()
         try:
@@ -99,11 +122,20 @@ def resolve_project_id(
         except ValueError:
             continue
 
-    # 3. Basename (default — works for 99% of users)
-    if project.name:
-        return slugify(project.name)
+    # 3. Relative-to-home path slug — collision-safe with no configuration required.
+    #    ~/workspace/myapp → "workspace-myapp"
+    #    ~/personal/myapp  → "personal-myapp"
+    #    ~/myapp           → "myapp"  (same as old basename for top-level projects)
+    home = Path.home()
+    try:
+        rel = project.relative_to(home)
+        project_id = slugify(str(rel))
+        if project_id and project_id != "unknown":
+            return project_id
+    except ValueError:
+        pass
 
-    # 4. Full path slug (ultimate fallback)
+    # 4. Full path slug (ultimate fallback for projects outside the home directory)
     return slugify(str(project))
 
 

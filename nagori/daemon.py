@@ -127,19 +127,56 @@ def _clear_stale_summarizing() -> None:
 
 
 def _ensure_singleton() -> None:
-    """Exit if another daemon is already running."""
+    """
+    Exit if another daemon is already running.
+
+    Uses O_CREAT|O_EXCL to atomically claim the PID file, eliminating the
+    TOCTOU race between existence-check and file creation that the old
+    two-step pattern had.
+    """
     DAEMON_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if DAEMON_PID_FILE.exists():
+
+    try:
+        # Atomic claim: succeeds only if the file doesn't exist yet.
+        fd = os.open(str(DAEMON_PID_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+        # We own the file — _write_pid_file() will overwrite it with our PID.
+        return
+    except FileExistsError:
+        pass  # PID file already present — check the process inside
+
+    # PID file exists.  Inspect it.
+    try:
+        existing_pid = int(DAEMON_PID_FILE.read_text().strip())
+        os.kill(existing_pid, 0)
+        logger.info("nagori daemon already running (pid=%d) — exiting", existing_pid)
+        sys.exit(0)
+    except ProcessLookupError:
+        # Stale PID (process gone) — remove and retry the atomic claim once.
+        DAEMON_PID_FILE.unlink(missing_ok=True)
         try:
-            existing_pid = int(DAEMON_PID_FILE.read_text().strip())
-            os.kill(existing_pid, 0)  # raises if process not alive
-            logger.info(
-                "nagori daemon already running (pid=%d) — exiting", existing_pid
-            )
+            fd = os.open(str(DAEMON_PID_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+        except FileExistsError:
+            # Another process won the race on the retry — yield to it.
+            logger.info("nagori daemon lost singleton race on retry — exiting")
             sys.exit(0)
-        except (ProcessLookupError, ValueError):
-            # Stale PID file — proceed
-            pass
+    except PermissionError:
+        # Process exists but belongs to a different user.
+        logger.error(
+            "nagori daemon already running (pid=%d) but owned by a different user — exiting",
+            existing_pid,
+        )
+        sys.exit(1)
+    except ValueError:
+        # Corrupt PID file — remove and retry.
+        DAEMON_PID_FILE.unlink(missing_ok=True)
+        try:
+            fd = os.open(str(DAEMON_PID_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+        except FileExistsError:
+            logger.info("nagori daemon lost singleton race on retry — exiting")
+            sys.exit(0)
 
 
 def _write_pid_file() -> None:
@@ -153,12 +190,19 @@ def _remove_pid_file() -> None:
 # --- Main loop ---------------------------------------------------------------
 
 
+_HEARTBEAT_EVERY = 10  # Log a heartbeat every N poll cycles (every ~5 minutes)
+
+
 def _daemon_loop() -> None:
+    cycle = 0
     while True:
         try:
             _poll_all_projects()
         except Exception as exc:  # noqa: BLE001
             logger.error("daemon poll error: %s", exc, exc_info=True)
+        cycle += 1
+        if cycle % _HEARTBEAT_EVERY == 0:
+            logger.info("nagori daemon heartbeat (pid=%d, cycle=%d)", os.getpid(), cycle)
         time.sleep(POLL_INTERVAL_S)
 
 
@@ -319,13 +363,13 @@ def _summarize(project: Path, item: dict) -> None:
     tool = item.get("tool", "claude-code")
     ended_at = item.get("ended_at", "unknown")
 
-    # Escape any literal braces in the project path before calling .format()
-    # so a path like "/tmp/test{foo}" doesn't raise KeyError.
-    safe_project_dir = str(project).replace("{", "{{").replace("}", "}}")
+    # str.format() substitutes values in a single pass — it does NOT re-parse
+    # the substituted text for more format specs, so braces inside session_id,
+    # ended_at, or the project path are passed through literally without error.
     prompt = NAGORI_PROMPT.format(
         session_id=session_id,
         ended_at=ended_at,
-        project_dir=safe_project_dir,
+        project_dir=str(project),
     )
 
     from nagori.registry import mark_summarizing, unmark_summarizing
@@ -342,6 +386,23 @@ def _summarize(project: Path, item: dict) -> None:
             )
             move_to_failed(project, item)
             return  # No retry for unknown tools
+
+        # Summarization succeeded — push sessions to remote if sync is configured.
+        from nagori.sync import (
+            is_sync_active,
+            sync_push,
+            record_sync_failure,
+            clear_sync_failures,
+        )
+        if is_sync_active():
+            try:
+                sync_push()
+                clear_sync_failures()
+                logger.debug("session sync pushed for %s", project)
+            except Exception as sync_exc:  # noqa: BLE001
+                record_sync_failure(str(sync_exc), operation="push")
+                logger.warning("session sync push failed: %s", sync_exc)
+
     except Exception as exc:  # noqa: BLE001
         logger.error("summarization failed (attempt %d): %s", retry_count + 1, exc)
         retry_count += 1
@@ -424,6 +485,11 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
     content = result.stdout.strip()
     if not content:
         raise RuntimeError("claude --resume produced empty output — no summary written")
+    if not content.startswith("# Nagori"):
+        raise RuntimeError(
+            f"LLM output doesn't look like a nagori summary "
+            f"(expected '# Nagori …', got: {content[:80]!r})"
+        )
 
     from nagori.utils import nagori_sessions_dir, resolve_project_id
     project_id = resolve_project_id(project)
@@ -474,6 +540,11 @@ def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
     content = result.stdout.strip()
     if not content:
         raise RuntimeError("opencode run produced empty output — no summary written")
+    if not content.startswith("# Nagori"):
+        raise RuntimeError(
+            f"LLM output doesn't look like a nagori summary "
+            f"(expected '# Nagori …', got: {content[:80]!r})"
+        )
 
     from nagori.utils import nagori_sessions_dir, resolve_project_id
     project_id = resolve_project_id(project)

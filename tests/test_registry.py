@@ -227,6 +227,65 @@ class TestMoveToFailed:
         assert data["pending_summary_failed"][0]["session_id"] == "s1"
 
 
+class TestUpsertActiveRetry:
+    """Issue #7 — upsert_active retries on TimeoutError instead of silently dropping."""
+
+    def test_succeeds_on_second_attempt(self, project: Path) -> None:
+        """If the lock times out once, the retry succeeds and session is registered."""
+        call_count = 0
+        original_lock = __import__("nagori.registry", fromlist=["_registry_lock"])._registry_lock
+
+        def flaky_lock(proj):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise TimeoutError("simulated lock timeout")
+            return original_lock(proj)
+
+        import time as _time
+        with __import__("unittest.mock", fromlist=["patch"]).patch(
+            "nagori.registry._registry_lock", side_effect=flaky_lock
+        ), __import__("unittest.mock", fromlist=["patch"]).patch(
+            "nagori.registry.time.sleep"
+        ):
+            upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+
+        data = read(project)
+        assert "1000" in data["active"]
+
+    def test_logs_error_after_all_retries_exhausted(self, project: Path, caplog) -> None:
+        """When all retries fail, an ERROR is logged (session not silently dropped)."""
+        import logging
+
+        with __import__("unittest.mock", fromlist=["patch"]).patch(
+            "nagori.registry._registry_lock", side_effect=TimeoutError("always busy")
+        ), __import__("unittest.mock", fromlist=["patch"]).patch(
+            "nagori.registry.time.sleep"
+        ), caplog.at_level(logging.ERROR, logger="nagori.registry"):
+            upsert_active(
+                project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl",
+                _retries=2,
+            )
+
+        assert any("registration dropped" in r.message for r in caplog.records)
+
+    def test_no_retry_on_other_exceptions(self, project: Path) -> None:
+        """Non-TimeoutError exceptions propagate immediately (no retry)."""
+        call_count = 0
+
+        def boom(proj):
+            nonlocal call_count
+            call_count += 1
+            raise OSError("disk full")
+
+        with __import__("unittest.mock", fromlist=["patch"]).patch(
+            "nagori.registry._registry_lock", side_effect=boom
+        ), pytest.raises(OSError, match="disk full"):
+            upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+
+        assert call_count == 1  # no retry
+
+
 class TestConcurrency:
     def test_concurrent_upserts_no_corruption(self, project: Path) -> None:
         """Multiple threads writing simultaneously should not corrupt registry."""

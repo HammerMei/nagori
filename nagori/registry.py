@@ -24,7 +24,9 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # How long to wait for the lock before giving up (seconds).
-LOCK_TIMEOUT_S = 1.0
+# 5 s gives plenty of headroom for slow disks (registry writes are < 50 ms under
+# normal conditions) while still providing a hard ceiling to prevent hangs.
+LOCK_TIMEOUT_S = 5.0
 # Max time allowed to hold the lock (seconds). Enforced by caller discipline.
 LOCK_MAX_HOLD_S = 0.5
 
@@ -145,6 +147,7 @@ def upsert_active(
     transcript_path: str,
     tool: str = "claude-code",
     cwd: Path | str | None = None,
+    _retries: int = 3,
 ) -> None:
     """
     Update the active entry for a PID (Stop hook call).
@@ -153,11 +156,43 @@ def upsert_active(
     - If session_id matches existing: update last_seen only
     - If session_id changed: move old entry to pending_summary, create new entry
 
+    Retries up to _retries times on TimeoutError so the final Stop hook before
+    a session closes is not silently dropped due to a momentarily busy lock.
+
     Spec §4.2 logic.
     """
     key = str(pid)
     now = _now_iso()
 
+    for attempt in range(max(1, _retries)):
+        try:
+            _upsert_active_once(project, key, session_id, transcript_path, tool, cwd, now)
+            return
+        except TimeoutError:
+            if attempt < _retries - 1:
+                logger.debug(
+                    "upsert_active lock timeout (attempt %d/%d) — retrying",
+                    attempt + 1, _retries,
+                )
+                time.sleep(0.05)
+            else:
+                logger.error(
+                    "upsert_active: could not acquire registry lock after %d attempts "
+                    "— session %s registration dropped",
+                    _retries, session_id,
+                )
+
+
+def _upsert_active_once(
+    project: Path | str,
+    key: str,
+    session_id: str,
+    transcript_path: str,
+    tool: str,
+    cwd: Path | str | None,
+    now: str,
+) -> None:
+    """Single attempt at the upsert — caller handles TimeoutError retry."""
     with _registry_lock(project):
         data = read(project)
         existing = data["active"].get(key)
@@ -174,10 +209,11 @@ def upsert_active(
             )
             return
 
+        pid_int = int(key)
         if existing is None:
             # New session — just register it
             data["active"][key] = _new_entry(
-                pid, session_id, transcript_path, tool, now, effective_cwd
+                pid_int, session_id, transcript_path, tool, now, effective_cwd
             )
         elif existing["session_id"] == session_id:
             # Same session — heartbeat only
@@ -190,7 +226,7 @@ def upsert_active(
             if not old.get("skip_capture") and not _already_pending(data, old["session_id"]):
                 data["pending_summary"].append(_to_pending(old))
             data["active"][key] = _new_entry(
-                pid, session_id, transcript_path, tool, now, effective_cwd
+                pid_int, session_id, transcript_path, tool, now, effective_cwd
             )
 
         _write_atomic(project, data)
