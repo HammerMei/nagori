@@ -96,7 +96,7 @@ def format_list(
 
     lines = ["Recent sessions (most recent first):\n"]
     for e in entries:
-        date_str = e.ended_at.strftime("%Y-%m-%d %H:%M UTC") if e.ended_at else "unknown"
+        date_str = e.ended_at.astimezone().strftime("%Y-%m-%d %H:%M") if e.ended_at else "unknown"
         short_id = e.session_id[:8]
         proj_tag = f"  [{e.project_id}]" if show_project and e.project_id else ""
         lines.append(
