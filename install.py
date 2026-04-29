@@ -4,17 +4,23 @@ Nagori setup tool.
 
 Commands
 --------
-install [--project <dir>] [--skills project|global]
+install [--project <dir>] [--scope global|project]
     Install nagori:
     - Install Python package (pip install -e .)
     - Write default global config to ~/.nagori/config.json
-    - Add Stop + UserPromptSubmit hooks to ~/.claude/settings.json (additive)
+    - Add Stop + UserPromptSubmit hooks to settings.json (additive)
     - Start the nagori daemon in background
-    - Initialize .nagori/config.json in the project (if --project given)
-    - Symlink skills into ~/.claude/skills/ (--skills global)
-      or <project>/.claude/skills/ (--skills project, requires --project)
+    - Symlink skills into the Claude skills directory
 
-uninstall [--project <dir>] [--skills project|global]
+    Scope controls where hooks and skills are installed (default: global):
+      global:  hooks → ~/.claude/settings.json, skills → ~/.claude/skills/
+      project: hooks → <dir>/.claude/settings.json, skills → <dir>/.claude/skills/
+               (uses --project dir, or CWD if --project is omitted)
+
+    --project <dir> also initializes <dir>/.nagori/config.json and .gitignore
+    regardless of scope.
+
+uninstall [--project <dir>] [--scope global|project]
     Reverse of install.
 """
 
@@ -81,44 +87,57 @@ GITIGNORE_ENTRIES: list[str] = []  # Nothing to gitignore in Phase 2 (state is i
 # ---------------------------------------------------------------------------
 
 
-def _resolve_skills_dst(
-    skills_scope: str,
+def _resolve_scope_paths(
+    scope: str,
     project: Path | None,
-) -> Path:
+) -> tuple[Path, Path, Path | None]:
     """
-    Return the directory to install skills into.
+    Return (settings_path, skills_dst, effective_project) for the given scope.
 
-    Rules:
-      global (default)  → ~/.claude/skills/
-      project           → <project>/.claude/skills/
-                          (<project> defaults to CWD if --project not given)
+    global (default):
+      settings_path    → ~/.claude/settings.json
+      skills_dst       → ~/.claude/skills/
+      effective_project → --project dir if given, else None (no project init)
+
+    project:
+      settings_path    → <project>/.claude/settings.json
+      skills_dst       → <project>/.claude/skills/
+      effective_project → --project dir if given, else CWD
     """
-    if skills_scope == "global":
-        return Path.home() / ".claude" / "skills"
-    # skills_scope == "project"
+    if scope == "global":
+        return (
+            GLOBAL_SETTINGS,
+            Path.home() / ".claude" / "skills",
+            project,  # None if --project not given — no project init
+        )
+    # scope == "project"
     base = project if project is not None else Path.cwd().resolve()
-    return base / ".claude" / "skills"
+    return (
+        base / ".claude" / "settings.json",
+        base / ".claude" / "skills",
+        base,
+    )
 
 
-def install(project: Path | None = None, skills_scope: str = "global") -> int:
+def install(project: Path | None = None, scope: str = "global") -> int:
     errors: list[str] = []
 
-    skills_dst = _resolve_skills_dst(skills_scope, project)
+    settings_path, skills_dst, effective_project = _resolve_scope_paths(scope, project)
 
     steps = [
         ("pip install", _pip_install),
         ("nagori home", _ensure_nagori_home),
         ("global config", _write_default_config),
-        ("hooks", _add_hooks_to_settings),
+        ("hooks", lambda: _add_hooks_to_settings(settings_path)),
         ("opencode plugin", _install_opencode_plugin),
         ("daemon", _install_daemon),
         ("skills", lambda: _install_skills(skills_dst)),
     ]
 
-    if project:
+    if effective_project:
         steps += [
-            ("project nagori dir", lambda: _init_project_nagori_dir(project)),
-            ("gitignore", lambda: _update_gitignore(project, add=True)),
+            ("project nagori dir", lambda: _init_project_nagori_dir(effective_project)),
+            ("gitignore", lambda: _update_gitignore(effective_project, add=True)),
         ]
 
     for name, step in steps:
@@ -136,20 +155,20 @@ def install(project: Path | None = None, skills_scope: str = "global") -> int:
     return 0
 
 
-def uninstall(project: Path | None = None, skills_scope: str = "global") -> int:
+def uninstall(project: Path | None = None, scope: str = "global") -> int:
     errors: list[str] = []
 
-    skills_dst = _resolve_skills_dst(skills_scope, project)
+    settings_path, skills_dst, effective_project = _resolve_scope_paths(scope, project)
 
     steps: list[tuple[str, object]] = [
         ("daemon", _uninstall_daemon),
-        ("hooks", _remove_hooks_from_settings),
+        ("hooks", lambda: _remove_hooks_from_settings(settings_path)),
         ("opencode plugin", _uninstall_opencode_plugin),
         ("skills", lambda: _uninstall_skills(skills_dst)),
     ]
 
-    if project:
-        steps.append(("gitignore", lambda: _update_gitignore(project, add=False)))
+    if effective_project:
+        steps.append(("gitignore", lambda: _update_gitignore(effective_project, add=False)))
 
     for name, step in steps:
         try:
@@ -219,13 +238,14 @@ def _find_claude_bin() -> str:
     return found or "claude"
 
 
-def _add_hooks_to_settings() -> None:
+def _add_hooks_to_settings(settings_path: Path = GLOBAL_SETTINGS) -> None:
     """
-    Add nagori Stop + UserPromptSubmit hooks and allowlist to ~/.claude/settings.json.
+    Add nagori Stop + UserPromptSubmit hooks and allowlist to settings_path.
 
     Additive — preserves existing hooks (spec §11).
+    Defaults to ~/.claude/settings.json (global scope).
     """
-    settings = _read_settings(GLOBAL_SETTINGS)
+    settings = _read_settings(settings_path)
     settings.setdefault("hooks", {})
 
     # Stop hook
@@ -245,7 +265,7 @@ def _add_hooks_to_settings() -> None:
     # Allowlist all nagori CLI commands so skills don't prompt for bash permission
     _add_allowlist_entry(settings, "Bash(nagori *)")
 
-    _write_settings(GLOBAL_SETTINGS, settings)
+    _write_settings(settings_path, settings)
 
 
 def _add_allowlist_entry(settings: dict, rule: str) -> None:
@@ -256,11 +276,11 @@ def _add_allowlist_entry(settings: dict, rule: str) -> None:
         allow.append(rule)
 
 
-def _remove_hooks_from_settings() -> None:
-    """Remove nagori hooks and allowlist entries from settings.json."""
-    if not GLOBAL_SETTINGS.exists():
+def _remove_hooks_from_settings(settings_path: Path = GLOBAL_SETTINGS) -> None:
+    """Remove nagori hooks and allowlist entries from settings_path."""
+    if not settings_path.exists():
         return
-    settings = _read_settings(GLOBAL_SETTINGS)
+    settings = _read_settings(settings_path)
 
     # Remove allowlist entry
     perms = settings.get("permissions", {})
@@ -283,7 +303,7 @@ def _remove_hooks_from_settings() -> None:
             if not hooks[event]:
                 del hooks[event]
 
-    _write_settings(GLOBAL_SETTINGS, settings)
+    _write_settings(settings_path, settings)
 
 
 def _add_hook(hooks_dict: dict, event: str, command: str) -> None:
@@ -498,14 +518,14 @@ def main() -> None:
         help="Project directory to initialize (adds .nagori/config.json, updates .gitignore)",
     )
     p_install.add_argument(
-        "--skills",
-        metavar="SCOPE",
-        choices=["project", "global"],
+        "--scope",
+        choices=["global", "project"],
         default="global",
         help=(
-            "Where to install skill symlinks (default: global). "
-            "'global' → ~/.claude/skills/ (available in every project). "
-            "'project' → <dir>/.claude/skills/ (uses --project dir, or CWD if omitted)."
+            "Installation scope (default: global). "
+            "'global': hooks → ~/.claude/settings.json, skills → ~/.claude/skills/. "
+            "'project': hooks → <dir>/.claude/settings.json, skills → <dir>/.claude/skills/ "
+            "(uses --project dir, or CWD if omitted)."
         ),
     )
 
@@ -516,21 +536,20 @@ def main() -> None:
         help="Project directory to clean up",
     )
     p_uninstall.add_argument(
-        "--skills",
-        metavar="SCOPE",
-        choices=["project", "global"],
+        "--scope",
+        choices=["global", "project"],
         default="global",
-        help="Remove skill symlinks from the given scope (default: global).",
+        help="Scope to remove hooks and skills from (default: global).",
     )
 
     args = parser.parse_args()
     project = Path(args.project).resolve() if getattr(args, "project", None) else None
-    skills_scope = args.skills  # always set (argparse default="global")
+    scope = args.scope
 
     if args.command == "install":
-        sys.exit(install(project, skills_scope=skills_scope))
+        sys.exit(install(project, scope=scope))
     elif args.command == "uninstall":
-        sys.exit(uninstall(project, skills_scope=skills_scope))
+        sys.exit(uninstall(project, scope=scope))
 
 
 if __name__ == "__main__":
