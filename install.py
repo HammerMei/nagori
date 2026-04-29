@@ -82,31 +82,25 @@ GITIGNORE_ENTRIES: list[str] = []  # Nothing to gitignore in Phase 2 (state is i
 
 
 def _resolve_skills_dst(
-    skills_scope: str | None,
+    skills_scope: str,
     project: Path | None,
-) -> Path | None:
+) -> Path:
     """
-    Return the directory to install skills into, or None if skills should be skipped.
+    Return the directory to install skills into.
 
     Rules:
-      --skills global            → ~/.claude/skills/
-      --skills project           → <project>/.claude/skills/ (requires --project)
-      --project <dir> (no flag)  → <project>/.claude/skills/ (backward compat)
-      neither                    → None (no skills)
+      global (default)  → ~/.claude/skills/
+      project           → <project>/.claude/skills/
+                          (<project> defaults to CWD if --project not given)
     """
     if skills_scope == "global":
         return Path.home() / ".claude" / "skills"
-    if skills_scope == "project":
-        if project is None:
-            raise ValueError("--skills project requires --project <dir>")
-        return project / ".claude" / "skills"
-    # Backward compat: --project without --skills installs project-scope skills.
-    if project is not None:
-        return project / ".claude" / "skills"
-    return None
+    # skills_scope == "project"
+    base = project if project is not None else Path.cwd().resolve()
+    return base / ".claude" / "skills"
 
 
-def install(project: Path | None = None, skills_scope: str | None = None) -> int:
+def install(project: Path | None = None, skills_scope: str = "global") -> int:
     errors: list[str] = []
 
     skills_dst = _resolve_skills_dst(skills_scope, project)
@@ -118,6 +112,7 @@ def install(project: Path | None = None, skills_scope: str | None = None) -> int
         ("hooks", _add_hooks_to_settings),
         ("opencode plugin", _install_opencode_plugin),
         ("daemon", _install_daemon),
+        ("skills", lambda: _install_skills(skills_dst)),
     ]
 
     if project:
@@ -125,9 +120,6 @@ def install(project: Path | None = None, skills_scope: str | None = None) -> int
             ("project nagori dir", lambda: _init_project_nagori_dir(project)),
             ("gitignore", lambda: _update_gitignore(project, add=True)),
         ]
-
-    if skills_dst is not None:
-        steps.append(("skills", lambda: _install_skills(skills_dst)))
 
     for name, step in steps:
         try:
@@ -144,7 +136,7 @@ def install(project: Path | None = None, skills_scope: str | None = None) -> int
     return 0
 
 
-def uninstall(project: Path | None = None, skills_scope: str | None = None) -> int:
+def uninstall(project: Path | None = None, skills_scope: str = "global") -> int:
     errors: list[str] = []
 
     skills_dst = _resolve_skills_dst(skills_scope, project)
@@ -153,13 +145,11 @@ def uninstall(project: Path | None = None, skills_scope: str | None = None) -> i
         ("daemon", _uninstall_daemon),
         ("hooks", _remove_hooks_from_settings),
         ("opencode plugin", _uninstall_opencode_plugin),
+        ("skills", lambda: _uninstall_skills(skills_dst)),
     ]
 
     if project:
         steps.append(("gitignore", lambda: _update_gitignore(project, add=False)))
-
-    if skills_dst is not None:
-        steps.append(("skills", lambda: _uninstall_skills(skills_dst)))
 
     for name, step in steps:
         try:
@@ -511,10 +501,11 @@ def main() -> None:
         "--skills",
         metavar="SCOPE",
         choices=["project", "global"],
+        default="global",
         help=(
-            "Install skill files. "
-            "'global' → ~/.claude/skills/ (works in every project). "
-            "'project' → <project>/.claude/skills/ (requires --project)."
+            "Where to install skill symlinks (default: global). "
+            "'global' → ~/.claude/skills/ (available in every project). "
+            "'project' → <dir>/.claude/skills/ (uses --project dir, or CWD if omitted)."
         ),
     )
 
@@ -528,16 +519,13 @@ def main() -> None:
         "--skills",
         metavar="SCOPE",
         choices=["project", "global"],
-        help="Remove skill symlinks from the given scope ('project' or 'global').",
+        default="global",
+        help="Remove skill symlinks from the given scope (default: global).",
     )
 
     args = parser.parse_args()
     project = Path(args.project).resolve() if getattr(args, "project", None) else None
-    skills_scope = getattr(args, "skills", None)
-
-    # Validate scope/project combination before running any steps.
-    if skills_scope == "project" and project is None:
-        parser.error("--skills project requires --project <dir>")
+    skills_scope = args.skills  # always set (argparse default="global")
 
     if args.command == "install":
         sys.exit(install(project, skills_scope=skills_scope))
