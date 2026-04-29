@@ -371,6 +371,44 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_retry_failed(args: argparse.Namespace) -> int:
+    """
+    Move items from pending_summary_failed back into pending_summary for retry.
+
+    Resets retry_count=0 so the daemon gives each item a fresh MAX_RETRIES attempts.
+    """
+    from nagori.registry import requeue_failed
+
+    cwd = Path(getattr(args, "cwd", ".")).resolve()
+    project = _find_project(cwd)
+
+    session_id = getattr(args, "session_id", None)
+    requeue_all = getattr(args, "all", False)
+
+    if not session_id and not requeue_all:
+        print(
+            "Specify --session-id <id> to retry one session, or --all to retry all.",
+            file=sys.stderr,
+        )
+        return 1
+
+    count = requeue_failed(project, session_id=session_id)
+    if count == 0:
+        if session_id:
+            print(
+                f"No DLQ entry found for session {session_id}.",
+                file=sys.stderr,
+            )
+        else:
+            print("No DLQ entries to retry.")
+        return 0
+
+    noun = "item" if count == 1 else "items"
+    target = f"session {session_id}" if session_id else "all sessions"
+    print(f"Re-queued {count} {noun} ({target}) — daemon will retry on next poll cycle.")
+    return 0
+
+
 def cmd_sync_setup(args: argparse.Namespace) -> int:
     from nagori.sync import setup_sync
 
@@ -656,6 +694,30 @@ def main() -> None:
         help="Project working directory (default: current dir)",
     )
     p_status.set_defaults(func=cmd_status)
+
+    # retry-failed
+    p_retry = subparsers.add_parser(
+        "retry-failed",
+        help="Re-queue DLQ sessions (pending_summary_failed) for another summarization attempt",
+    )
+    p_retry.add_argument(
+        "--cwd",
+        default=".",
+        help="Project working directory (default: current dir)",
+    )
+    retry_target = p_retry.add_mutually_exclusive_group(required=True)
+    retry_target.add_argument(
+        "--session-id",
+        dest="session_id",
+        metavar="SESSION_ID",
+        help="Re-queue a single DLQ entry by session ID",
+    )
+    retry_target.add_argument(
+        "--all",
+        action="store_true",
+        help="Re-queue all DLQ entries for the project",
+    )
+    p_retry.set_defaults(func=cmd_retry_failed)
 
     # sync
     p_sync = subparsers.add_parser(

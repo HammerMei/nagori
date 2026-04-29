@@ -17,8 +17,11 @@ from nagori.registry import (
     mark_summarizing,
     move_to_failed,
     pop_pending,
+    prune_failed_dlq,
+    push_pending,
     read,
     registry_path,
+    requeue_failed,
     set_skip_capture,
     unmark_summarizing,
     upsert_active,
@@ -317,3 +320,160 @@ class TestConcurrency:
         # Should be able to parse without error
         for entry in data["active"].values():
             assert "session_id" in entry
+
+
+class TestRequeueFailed:
+    """Tests for requeue_failed() — move DLQ entries back into pending_summary."""
+
+    def _make_dlq_item(self, session_id: str, retry_count: int = 3) -> dict:
+        return {
+            "session_id": session_id,
+            "transcript_path": f"/t/{session_id}.jsonl",
+            "project": "/some/project",
+            "tool": "claude-code",
+            "ended_at": "2026-01-01T00:00:00+00:00",
+            "retry_count": retry_count,
+        }
+
+    def test_requeues_all_when_no_session_id(self, project: Path) -> None:
+        """requeue_failed(project) moves all DLQ items to pending_summary."""
+        item_a = self._make_dlq_item("s-alpha")
+        item_b = self._make_dlq_item("s-beta")
+        move_to_failed(project, item_a)
+        move_to_failed(project, item_b)
+
+        count = requeue_failed(project)
+
+        assert count == 2
+        data = read(project)
+        assert data.get("pending_summary_failed") == []
+        session_ids = {e["session_id"] for e in data["pending_summary"]}
+        assert session_ids == {"s-alpha", "s-beta"}
+
+    def test_requeues_only_matching_session_id(self, project: Path) -> None:
+        """requeue_failed(project, session_id=...) moves only that one item."""
+        item_a = self._make_dlq_item("s-alpha")
+        item_b = self._make_dlq_item("s-beta")
+        move_to_failed(project, item_a)
+        move_to_failed(project, item_b)
+
+        count = requeue_failed(project, session_id="s-alpha")
+
+        assert count == 1
+        data = read(project)
+        # s-alpha is now in pending, s-beta stays in DLQ
+        assert len(data["pending_summary"]) == 1
+        assert data["pending_summary"][0]["session_id"] == "s-alpha"
+        assert len(data["pending_summary_failed"]) == 1
+        assert data["pending_summary_failed"][0]["session_id"] == "s-beta"
+
+    def test_resets_retry_count_to_zero(self, project: Path) -> None:
+        """Requeued items have retry_count reset to 0."""
+        item = self._make_dlq_item("s1", retry_count=5)
+        move_to_failed(project, item)
+
+        requeue_failed(project)
+
+        data = read(project)
+        assert data["pending_summary"][0]["retry_count"] == 0
+
+    def test_returns_zero_when_dlq_empty(self, project: Path) -> None:
+        """Returns 0 when there are no DLQ entries."""
+        count = requeue_failed(project)
+        assert count == 0
+
+    def test_returns_zero_when_session_id_not_in_dlq(self, project: Path) -> None:
+        """Returns 0 when the specified session_id has no DLQ entry."""
+        item = self._make_dlq_item("s1")
+        move_to_failed(project, item)
+
+        count = requeue_failed(project, session_id="s-nonexistent")
+
+        assert count == 0
+        data = read(project)
+        # Original DLQ entry untouched
+        assert len(data.get("pending_summary_failed", [])) == 1
+
+
+class TestPruneFailedDlq:
+    """Tests for prune_failed_dlq() — TTL-based cleanup of stale DLQ entries."""
+
+    def _make_dlq_item(self, session_id: str, ended_at: str) -> dict:
+        return {
+            "session_id": session_id,
+            "transcript_path": f"/t/{session_id}.jsonl",
+            "project": "/some/project",
+            "tool": "claude-code",
+            "ended_at": ended_at,
+            "retry_count": 3,
+        }
+
+    def test_removes_entries_older_than_ttl(self, project: Path) -> None:
+        """Entries with ended_at older than max_age_days are removed."""
+        old_item = self._make_dlq_item("s-old", "2020-01-01T00:00:00+00:00")
+        new_item = self._make_dlq_item("s-new", "2099-01-01T00:00:00+00:00")
+        move_to_failed(project, old_item)
+        move_to_failed(project, new_item)
+
+        removed = prune_failed_dlq(project, max_age_days=7)
+
+        assert removed == 1
+        data = read(project)
+        remaining = data.get("pending_summary_failed", [])
+        assert len(remaining) == 1
+        assert remaining[0]["session_id"] == "s-new"
+
+    def test_keeps_entries_within_ttl(self, project: Path) -> None:
+        """Entries younger than max_age_days are not removed."""
+        recent_item = self._make_dlq_item("s-recent", "2099-12-31T00:00:00+00:00")
+        move_to_failed(project, recent_item)
+
+        removed = prune_failed_dlq(project, max_age_days=7)
+
+        assert removed == 0
+        data = read(project)
+        assert len(data.get("pending_summary_failed", [])) == 1
+
+    def test_returns_zero_when_dlq_empty(self, project: Path) -> None:
+        """Returns 0 when there is nothing to prune."""
+        removed = prune_failed_dlq(project, max_age_days=7)
+        assert removed == 0
+
+    def test_keeps_entries_with_missing_ended_at(self, project: Path) -> None:
+        """Entries with no ended_at field are kept (safe default)."""
+        item = {
+            "session_id": "s-no-date",
+            "transcript_path": "/t/s.jsonl",
+            "project": "/p",
+            "tool": "claude-code",
+            "retry_count": 3,
+            # No ended_at key
+        }
+        move_to_failed(project, item)
+
+        removed = prune_failed_dlq(project, max_age_days=1)
+
+        assert removed == 0
+        data = read(project)
+        assert len(data.get("pending_summary_failed", [])) == 1
+
+    def test_keeps_entries_with_unparseable_ended_at(self, project: Path) -> None:
+        """Entries with malformed ended_at are kept (safe default)."""
+        item = self._make_dlq_item("s-bad-date", "not-a-date")
+        move_to_failed(project, item)
+
+        removed = prune_failed_dlq(project, max_age_days=7)
+
+        assert removed == 0
+
+    def test_does_not_write_when_nothing_pruned(self, project: Path) -> None:
+        """No registry write occurs when 0 entries are pruned."""
+        from unittest.mock import patch
+        from nagori import registry as reg_mod
+
+        # Nothing in DLQ — _write_atomic should not be called
+        with patch.object(reg_mod, "_write_atomic") as mock_write:
+            removed = prune_failed_dlq(project, max_age_days=7)
+
+        assert removed == 0
+        mock_write.assert_not_called()

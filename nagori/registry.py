@@ -361,6 +361,85 @@ def move_to_failed(project: Path | str, item: dict) -> None:
         _write_atomic(project, data)
 
 
+def requeue_failed(
+    project: Path | str,
+    session_id: str | None = None,
+) -> int:
+    """
+    Move items from pending_summary_failed back into pending_summary.
+
+    Resets retry_count to 0 so the daemon gives them a fresh MAX_RETRIES attempts.
+
+    Args:
+        project:    Project directory (nagori project root).
+        session_id: If given, only requeue the entry with this session ID.
+                    If None, requeue all DLQ entries for the project.
+
+    Returns:
+        Number of items requeued.
+    """
+    with _registry_lock(project):
+        data = read(project)
+        failed = data.get("pending_summary_failed", [])
+
+        if session_id is not None:
+            to_requeue = [x for x in failed if x.get("session_id") == session_id]
+            keep = [x for x in failed if x.get("session_id") != session_id]
+        else:
+            to_requeue = list(failed)
+            keep = []
+
+        for item in to_requeue:
+            item["retry_count"] = 0  # fresh start
+
+        data["pending_summary_failed"] = keep
+        data.setdefault("pending_summary", [])
+        data["pending_summary"].extend(to_requeue)
+        _write_atomic(project, data)
+        return len(to_requeue)
+
+
+def prune_failed_dlq(project: Path | str, max_age_days: int) -> int:
+    """
+    Remove stale entries from pending_summary_failed.
+
+    Any DLQ entry whose ended_at is older than max_age_days is deleted.
+    Entries with missing or unparseable ended_at are kept (safe default).
+
+    Returns:
+        Number of entries removed.
+    """
+    from datetime import timedelta
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+
+    with _registry_lock(project):
+        data = read(project)
+        failed = data.get("pending_summary_failed", [])
+
+        kept: list[dict] = []
+        removed = 0
+        for item in failed:
+            ended_at_str = item.get("ended_at", "")
+            try:
+                ended_at = datetime.fromisoformat(ended_at_str)
+                # Make timezone-aware if naive
+                if ended_at.tzinfo is None:
+                    ended_at = ended_at.replace(tzinfo=timezone.utc)
+                if ended_at < cutoff:
+                    removed += 1
+                    continue
+            except (ValueError, TypeError):
+                pass  # keep entries with unparseable timestamps
+            kept.append(item)
+
+        if removed:
+            data["pending_summary_failed"] = kept
+            _write_atomic(project, data)
+
+        return removed
+
+
 # --- Helpers -----------------------------------------------------------------
 
 

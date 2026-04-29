@@ -227,6 +227,18 @@ def _load_projects_index() -> list[str]:
         return []
 
 
+def _prune_dlq(project: Path) -> None:
+    """Prune stale DLQ entries per the configured TTL (default: 7 days)."""
+    from nagori.registry import prune_failed_dlq
+    from nagori.utils import load_global_config
+
+    cfg = load_global_config()
+    ttl_days = int(cfg.get("dlq_ttl_days", 7))
+    removed = prune_failed_dlq(project, ttl_days)
+    if removed:
+        logger.info("pruned %d stale DLQ entries (>%dd) for %s", removed, ttl_days, project)
+
+
 def _poll_project(project: Path) -> None:
     from nagori.registry import mark_dead, pop_pending, read
 
@@ -234,6 +246,9 @@ def _poll_project(project: Path) -> None:
     # This accumulates when hook subprocesses each register under their own PID
     # (getppid() falls back to getpid() when a shell intermediary is present).
     _dedup_active(project)
+
+    # Prune stale DLQ entries.  TTL is read from global config (default: 7 days).
+    _prune_dlq(project)
 
     data = read(project)
 

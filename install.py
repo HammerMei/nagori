@@ -180,6 +180,7 @@ def _write_default_config() -> None:
         "auto_inject_mode": "notice",
         "ignore_project_patterns": [],   # e.g. ["/tmp/*", "~/scratch/*"]
         "project_base_dirs": [],         # e.g. ["~/workspace", "~/work"]
+        "dlq_ttl_days": 7,              # DLQ entries older than this are pruned automatically
         **existing,
         # Always refresh these machine-specific paths
         "claude_bin_path": claude_bin,
