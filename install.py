@@ -4,15 +4,17 @@ Nagori setup tool.
 
 Commands
 --------
-install [--global | --project <dir>]
+install [--project <dir>] [--skills project|global]
     Install nagori:
     - Install Python package (pip install -e .)
     - Write default global config to ~/.nagori/config.json
     - Add Stop + UserPromptSubmit hooks to ~/.claude/settings.json (additive)
     - Start the nagori daemon in background
     - Initialize .nagori/config.json in the project (if --project given)
+    - Symlink skills into ~/.claude/skills/ (--skills global)
+      or <project>/.claude/skills/ (--skills project, requires --project)
 
-uninstall [--global | --project <dir>]
+uninstall [--project <dir>] [--skills project|global]
     Reverse of install.
 """
 
@@ -79,8 +81,35 @@ GITIGNORE_ENTRIES: list[str] = []  # Nothing to gitignore in Phase 2 (state is i
 # ---------------------------------------------------------------------------
 
 
-def install(project: Path | None = None) -> int:
+def _resolve_skills_dst(
+    skills_scope: str | None,
+    project: Path | None,
+) -> Path | None:
+    """
+    Return the directory to install skills into, or None if skills should be skipped.
+
+    Rules:
+      --skills global            → ~/.claude/skills/
+      --skills project           → <project>/.claude/skills/ (requires --project)
+      --project <dir> (no flag)  → <project>/.claude/skills/ (backward compat)
+      neither                    → None (no skills)
+    """
+    if skills_scope == "global":
+        return Path.home() / ".claude" / "skills"
+    if skills_scope == "project":
+        if project is None:
+            raise ValueError("--skills project requires --project <dir>")
+        return project / ".claude" / "skills"
+    # Backward compat: --project without --skills installs project-scope skills.
+    if project is not None:
+        return project / ".claude" / "skills"
+    return None
+
+
+def install(project: Path | None = None, skills_scope: str | None = None) -> int:
     errors: list[str] = []
+
+    skills_dst = _resolve_skills_dst(skills_scope, project)
 
     steps = [
         ("pip install", _pip_install),
@@ -94,9 +123,11 @@ def install(project: Path | None = None) -> int:
     if project:
         steps += [
             ("project nagori dir", lambda: _init_project_nagori_dir(project)),
-            ("skills", lambda: _install_skills(project)),
             ("gitignore", lambda: _update_gitignore(project, add=True)),
         ]
+
+    if skills_dst is not None:
+        steps.append(("skills", lambda: _install_skills(skills_dst)))
 
     for name, step in steps:
         try:
@@ -113,8 +144,10 @@ def install(project: Path | None = None) -> int:
     return 0
 
 
-def uninstall(project: Path | None = None) -> int:
+def uninstall(project: Path | None = None, skills_scope: str | None = None) -> int:
     errors: list[str] = []
+
+    skills_dst = _resolve_skills_dst(skills_scope, project)
 
     steps: list[tuple[str, object]] = [
         ("daemon", _uninstall_daemon),
@@ -123,10 +156,10 @@ def uninstall(project: Path | None = None) -> int:
     ]
 
     if project:
-        steps += [
-            ("skills", lambda: _uninstall_skills(project)),
-            ("gitignore", lambda: _update_gitignore(project, add=False)),
-        ]
+        steps.append(("gitignore", lambda: _update_gitignore(project, add=False)))
+
+    if skills_dst is not None:
+        steps.append(("skills", lambda: _uninstall_skills(skills_dst)))
 
     for name, step in steps:
         try:
@@ -333,18 +366,21 @@ def _uninstall_daemon() -> None:
     subprocess.run(["nagori", "daemon", "stop"], capture_output=True)
 
 
-def _install_skills(project: Path) -> None:
+def _install_skills(skills_dst: Path) -> None:
     """
-    Symlink nagori skill directories into <project>/.claude/skills/.
+    Symlink nagori skill directories into skills_dst.
 
-    Each skill dir (skills/handoff/, skills/nagori-skip/, etc.) is symlinked
-    individually so the agent can load it by name.
+    skills_dst is either:
+      ~/.claude/skills/              (--skills global)
+      <project>/.claude/skills/     (--skills project)
+
+    Each skill dir is symlinked individually so the agent can load it by name.
+    Existing non-symlink entries are left untouched (user-managed skills).
     """
     skills_src = Path(__file__).resolve().parent / "skills"
     if not skills_src.is_dir():
         return
 
-    skills_dst = project / ".claude" / "skills"
     skills_dst.mkdir(parents=True, exist_ok=True)
 
     for skill_dir in sorted(skills_src.iterdir()):
@@ -356,13 +392,12 @@ def _install_skills(project: Path) -> None:
         elif target.exists():
             continue  # Don't clobber non-symlink (user-managed skill)
         target.symlink_to(skill_dir.resolve())
-        print(f"    → symlinked skill: {skill_dir.name}")
+        print(f"    → symlinked skill: {skill_dir.name} → {skills_dst}")
 
 
-def _uninstall_skills(project: Path) -> None:
-    """Remove nagori skill symlinks from <project>/.claude/skills/."""
+def _uninstall_skills(skills_dst: Path) -> None:
+    """Remove nagori skill symlinks from skills_dst."""
     skills_src = Path(__file__).resolve().parent / "skills"
-    skills_dst = project / ".claude" / "skills"
 
     if not skills_dst.is_dir() or not skills_src.is_dir():
         return
@@ -470,7 +505,17 @@ def main() -> None:
     p_install.add_argument(
         "--project",
         metavar="DIR",
-        help="Project directory to initialize (adds .claude/context/, updates .gitignore)",
+        help="Project directory to initialize (adds .nagori/config.json, updates .gitignore)",
+    )
+    p_install.add_argument(
+        "--skills",
+        metavar="SCOPE",
+        choices=["project", "global"],
+        help=(
+            "Install skill files. "
+            "'global' → ~/.claude/skills/ (works in every project). "
+            "'project' → <project>/.claude/skills/ (requires --project)."
+        ),
     )
 
     p_uninstall = subparsers.add_parser("uninstall", help="Uninstall nagori")
@@ -479,14 +524,25 @@ def main() -> None:
         metavar="DIR",
         help="Project directory to clean up",
     )
+    p_uninstall.add_argument(
+        "--skills",
+        metavar="SCOPE",
+        choices=["project", "global"],
+        help="Remove skill symlinks from the given scope ('project' or 'global').",
+    )
 
     args = parser.parse_args()
     project = Path(args.project).resolve() if getattr(args, "project", None) else None
+    skills_scope = getattr(args, "skills", None)
+
+    # Validate scope/project combination before running any steps.
+    if skills_scope == "project" and project is None:
+        parser.error("--skills project requires --project <dir>")
 
     if args.command == "install":
-        sys.exit(install(project))
+        sys.exit(install(project, skills_scope=skills_scope))
     elif args.command == "uninstall":
-        sys.exit(uninstall(project))
+        sys.exit(uninstall(project, skills_scope=skills_scope))
 
 
 if __name__ == "__main__":
