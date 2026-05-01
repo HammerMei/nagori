@@ -15,3 +15,5 @@ htmlcov/
 
 # nagori local state (machine-specific, not for repos)
 .nagori/
+.tamago/machine.env
+.tamago/machine.toml
