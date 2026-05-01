@@ -22,6 +22,8 @@ class SessionEntry:
     ended_at: datetime | None
     capture_type: str    # "auto" | "on-demand"
     project_id: str | None = None   # set when listing across multiple projects
+    significant: bool | None = None  # True/False from Significant field; None = field absent (old sessions)
+    file_size_bytes: int = 0         # raw byte count of the archive file
 
 
 def list_sessions(
@@ -29,12 +31,15 @@ def list_sessions(
     limit: int = 20,
     all_projects: bool = False,
     project_id: str | None = None,
+    include_trivial: bool = False,
 ) -> list[SessionEntry]:
     """
     Return sessions from the archive, most recent first.
 
     - all_projects=True: aggregate across every project in ~/.nagori/sessions/
     - project_id: list a specific project by ID (overrides project path resolution)
+    - include_trivial=False (default): hide sessions explicitly marked Significant=no
+    - include_trivial=True: show all sessions regardless of significance
     - default: resolve project_id from the given project directory
     """
     from nagori.utils import NAGORI_ROOT, nagori_sessions_dir, resolve_project_id
@@ -64,6 +69,12 @@ def list_sessions(
                 content = path.read_text(errors="replace")
             except OSError:
                 continue
+            # Parse Significant field: "yes" → True, "no" or anything else → False, absent → None
+            raw_sig = _parse_field(content, "Significant")
+            if raw_sig is None:
+                significant: bool | None = None
+            else:
+                significant = raw_sig.strip().lower() == "yes"
             entries.append(SessionEntry(
                 index=0,           # filled below
                 path=path,
@@ -72,7 +83,14 @@ def list_sessions(
                 ended_at=_parse_ended_at(content),
                 capture_type=_parse_field(content, "Type") or "auto",
                 project_id=pid if (all_projects or project_id) else None,
+                significant=significant,
+                file_size_bytes=path.stat().st_size,
             ))
+
+    # Filter by significance: hide trivial (significant=False) unless include_trivial is set.
+    # Sessions without the Significant field (None) are treated as significant for backward compat.
+    if not include_trivial:
+        entries = [e for e in entries if e.significant is not False]
 
     # Sort all entries by recency, then assign 1-based indices
     entries.sort(key=lambda e: e.ended_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
@@ -80,6 +98,17 @@ def list_sessions(
     for i, e in enumerate(entries, 1):
         e.index = i
     return entries
+
+
+def _format_size(size_bytes: int) -> str:
+    """Format byte count as a short human-readable string (e.g. '2.1KB', '15KB')."""
+    if size_bytes <= 0:
+        return ""
+    if size_bytes < 1024:
+        return f"{size_bytes}B"
+    if size_bytes < 10 * 1024:
+        return f"{size_bytes / 1024:.1f}KB"
+    return f"{size_bytes // 1024}KB"
 
 
 def format_list(
@@ -99,8 +128,11 @@ def format_list(
         date_str = e.ended_at.astimezone().strftime("%Y-%m-%d %H:%M") if e.ended_at else "unknown"
         short_id = e.session_id[:8]
         proj_tag = f"  [{e.project_id}]" if show_project and e.project_id else ""
+        trivial_tag = "  [trivial]" if e.significant is False else ""
+        size_str = _format_size(e.file_size_bytes)
+        capture_info = f"{e.capture_type}, {size_str}" if size_str else e.capture_type
         lines.append(
-            f"[{e.index:>2}]  {date_str}  {short_id}  {e.label}  ({e.capture_type}){proj_tag}"
+            f"[{e.index:>2}]  {date_str}  {short_id}  {e.label}  ({capture_info}){proj_tag}{trivial_tag}"
         )
 
     lines.append("")

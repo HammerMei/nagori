@@ -38,15 +38,49 @@ def _make_opencode_db(tmp_path: Path, rows: list[tuple[str, str]]) -> Path:
 
 
 class TestOpencodeDbPath:
-    def test_macos_path(self) -> None:
-        with mock.patch("platform.system", return_value="Darwin"):
+    def test_macos_prefers_library_when_it_exists(self) -> None:
+        with (
+            mock.patch("platform.system", return_value="Darwin"),
+            mock.patch.object(Path, "exists", return_value=True),
+        ):
             p = _opencode_db_path()
+        # First candidate on macOS is the Library path
         assert "Library" in str(p)
         assert "Application Support" in str(p)
         assert p.name == "opencode.db"
 
+    def test_macos_falls_back_to_xdg_when_library_missing(self) -> None:
+        library_path = (
+            Path.home() / "Library" / "Application Support" / "opencode" / "opencode.db"
+        )
+        xdg_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+        def exists_side_effect(self_path: Path) -> bool:
+            return self_path == xdg_path
+
+        with (
+            mock.patch("platform.system", return_value="Darwin"),
+            mock.patch.object(Path, "exists", exists_side_effect),
+        ):
+            p = _opencode_db_path()
+        assert ".local/share" in str(p)
+        assert p.name == "opencode.db"
+
+    def test_macos_returns_library_default_when_neither_exists(self) -> None:
+        with (
+            mock.patch("platform.system", return_value="Darwin"),
+            mock.patch.object(Path, "exists", return_value=False),
+        ):
+            p = _opencode_db_path()
+        # Falls back to first candidate (Library path)
+        assert "Library" in str(p)
+        assert p.name == "opencode.db"
+
     def test_linux_path(self) -> None:
-        with mock.patch("platform.system", return_value="Linux"):
+        with (
+            mock.patch("platform.system", return_value="Linux"),
+            mock.patch.object(Path, "exists", return_value=False),
+        ):
             p = _opencode_db_path()
         assert ".local/share" in str(p)
         assert p.name == "opencode.db"
@@ -83,6 +117,58 @@ class TestGetSessionDirectory:
         with mock.patch.object(_oc_mod, "_opencode_db_path", return_value=corrupt):
             result = _get_session_directory("sess-abc")
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# _get_opencode_message_size
+# ---------------------------------------------------------------------------
+
+
+def _make_opencode_db_with_messages(tmp_path: Path, session_id: str, messages: list[str]) -> Path:
+    """Create an OpenCode SQLite DB with session + message rows."""
+    db = tmp_path / "opencode.db"
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT)")
+        conn.execute("INSERT INTO session VALUES (?, ?)", (session_id, "/fake/dir"))
+        conn.execute(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, "
+            "time_created INTEGER, time_updated INTEGER, data TEXT)"
+        )
+        for i, data in enumerate(messages):
+            conn.execute(
+                "INSERT INTO message VALUES (?, ?, ?, ?, ?)",
+                (f"msg-{i}", session_id, i, i, data),
+            )
+    return db
+
+
+class TestGetOpencodeMessageSize:
+    def test_returns_total_data_length(self, tmp_path: Path) -> None:
+        import nagori.hook_opencode as _oc_mod
+        from nagori.hook_opencode import _get_opencode_message_size
+
+        db = _make_opencode_db_with_messages(tmp_path, "sess-1", ["hello", "world!!"])
+        with mock.patch.object(_oc_mod, "_opencode_db_path", return_value=db):
+            size = _get_opencode_message_size("sess-1")
+        # "hello" = 5, "world!!" = 7 → total = 12
+        assert size == 12
+
+    def test_returns_zero_for_session_with_no_messages(self, tmp_path: Path) -> None:
+        import nagori.hook_opencode as _oc_mod
+        from nagori.hook_opencode import _get_opencode_message_size
+
+        db = _make_opencode_db_with_messages(tmp_path, "sess-empty", [])
+        with mock.patch.object(_oc_mod, "_opencode_db_path", return_value=db):
+            size = _get_opencode_message_size("sess-empty")
+        assert size == 0
+
+    def test_returns_none_when_db_missing(self, tmp_path: Path) -> None:
+        import nagori.hook_opencode as _oc_mod
+        from nagori.hook_opencode import _get_opencode_message_size
+
+        missing = tmp_path / "nope.db"
+        with mock.patch.object(_oc_mod, "_opencode_db_path", return_value=missing):
+            assert _get_opencode_message_size("sess-1") is None
 
 
 # ---------------------------------------------------------------------------

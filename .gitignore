@@ -3,13 +3,15 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# nagori — machine-local registry (do not commit)
-.claude/context/registry.json
-.claude/context/registry.lock
+# coverage reports
+.coverage
+coverage.json
+htmlcov/
 
-# nagori — machine-local registry (do not commit)
-.claude/context/.injected-*
+# local tool config
 .claude
 .opencode
-.tamago/machine.env
-.tamago/machine.toml
+.tamago/
+
+# nagori local state (machine-specific, not for repos)
+.nagori/

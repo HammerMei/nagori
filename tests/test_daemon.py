@@ -368,6 +368,81 @@ class TestSummarizeLLMValidation:
              pytest.raises(RuntimeError, match="exit 1"):
             _summarize_claude_code(project, self._item(), "prompt")
 
+    def test_claude_uses_configured_model(self, project: Path) -> None:
+        """summarization_model config key overrides the default 'haiku' for Claude Code."""
+        from nagori.daemon import _summarize_claude_code
+
+        valid_content = "# Nagori — Short-Term Memory\n**Session:** abc-123 | **Ended:** 2026-04-23T10:00:00Z | **Type:** auto | **Label:** test\n"
+        captured: list[list[str]] = []
+
+        def capture_run(cmd, **_kw):
+            captured.append(cmd)
+            return self._mock_result(valid_content)
+
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("nagori.utils.load_global_config", return_value={"claude_summarization_model": "claude-sonnet-4-5"}), \
+             mock.patch("subprocess.run", side_effect=capture_run):
+            _summarize_claude_code(project, self._item(), "prompt")
+
+        assert "--model" in captured[0]
+        assert captured[0][captured[0].index("--model") + 1] == "claude-sonnet-4-5"
+
+    def test_claude_defaults_to_haiku_when_model_not_configured(self, project: Path) -> None:
+        """When summarization_model is absent, Claude Code falls back to 'haiku'."""
+        from nagori.daemon import _summarize_claude_code
+
+        valid_content = "# Nagori — Short-Term Memory\n**Session:** abc-123 | **Ended:** 2026-04-23T10:00:00Z | **Type:** auto | **Label:** test\n"
+        captured: list[list[str]] = []
+
+        def capture_run(cmd, **_kw):
+            captured.append(cmd)
+            return self._mock_result(valid_content)
+
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("nagori.utils.load_global_config", return_value={}), \
+             mock.patch("subprocess.run", side_effect=capture_run):
+            _summarize_claude_code(project, self._item(), "prompt")
+
+        assert "--model" in captured[0]
+        assert captured[0][captured[0].index("--model") + 1] == "haiku"
+
+    def test_opencode_passes_model_when_configured(self, project: Path) -> None:
+        """When summarization_model is set, opencode run receives --model."""
+        from nagori.daemon import _summarize_opencode
+
+        valid_content = "# Nagori — Short-Term Memory\n**Session:** abc-123 | **Ended:** 2026-04-23T10:00:00Z | **Type:** auto | **Label:** test\n"
+        captured: list[list[str]] = []
+
+        def capture_run(cmd, **_kw):
+            captured.append(cmd)
+            return self._mock_result(valid_content)
+
+        item = {**self._item(), "tool": "opencode", "session_id": "sess-oc"}
+        with mock.patch("nagori.utils.load_global_config", return_value={"opencode_summarization_model": "claude-haiku-4-5"}), \
+             mock.patch("subprocess.run", side_effect=capture_run):
+            _summarize_opencode(project, item, "prompt")
+
+        assert "--model" in captured[0]
+        assert captured[0][captured[0].index("--model") + 1] == "claude-haiku-4-5"
+
+    def test_opencode_omits_model_when_not_configured(self, project: Path) -> None:
+        """When summarization_model is absent, opencode run gets no --model flag."""
+        from nagori.daemon import _summarize_opencode
+
+        valid_content = "# Nagori — Short-Term Memory\n**Session:** abc-123 | **Ended:** 2026-04-23T10:00:00Z | **Type:** auto | **Label:** test\n"
+        captured: list[list[str]] = []
+
+        def capture_run(cmd, **_kw):
+            captured.append(cmd)
+            return self._mock_result(valid_content)
+
+        item = {**self._item(), "tool": "opencode", "session_id": "sess-oc"}
+        with mock.patch("nagori.utils.load_global_config", return_value={}), \
+             mock.patch("subprocess.run", side_effect=capture_run):
+            _summarize_opencode(project, item, "prompt")
+
+        assert "--model" not in captured[0]
+
     def test_bad_output_causes_retry_in_summarize(self, project: Path) -> None:
         """When LLM validation fails, _summarize re-queues for retry."""
         from nagori.daemon import _summarize
@@ -386,6 +461,197 @@ class TestSummarizeLLMValidation:
         mock_push_pending.assert_called_once()
         requeued = mock_push_pending.call_args[0][1]
         assert requeued["retry_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# _is_transcript_too_small / min_transcript_size_bytes
+# ---------------------------------------------------------------------------
+
+
+class TestCustomLabel:
+    """Custom session label is injected into the summarization prompt."""
+
+    def _item(self, custom_label: str = "") -> dict:
+        base = {
+            "session_id": "abc-123",
+            "transcript_path": "/fake/t.jsonl",
+            "project": "/fake/project",
+            "tool": "claude-code",
+            "ended_at": "2026-04-30T10:00:00Z",
+            "retry_count": 0,
+        }
+        if custom_label:
+            base["custom_label"] = custom_label
+        return base
+
+    def _mock_result(self, stdout: str, returncode: int = 0) -> mock.MagicMock:
+        r = mock.MagicMock()
+        r.returncode = returncode
+        r.stdout = stdout
+        r.stderr = ""
+        return r
+
+    def test_custom_label_appears_in_prompt(self, tmp_path: Path) -> None:
+        """When custom_label is set, it is injected verbatim into the prompt."""
+        from nagori.daemon import _summarize
+
+        project = tmp_path / "proj"
+        project.mkdir()
+        item = {**self._item("auth refactor"), "project": str(project)}
+
+        valid_content = "# Nagori — Short-Term Memory\n**Session:** abc-123 | **Ended:** 2026-04-30T10:00:00Z | **Type:** auto | **Label:** auth refactor\n"
+        prompts_seen: list[str] = []
+
+        def capture(cmd, **_kw):
+            # The prompt is the last positional arg to claude --print
+            prompts_seen.append(cmd[cmd.index("--print") + 1])
+            return self._mock_result(valid_content)
+
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run", side_effect=capture), \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.sync.is_sync_active", return_value=False):
+            _summarize(project, item)
+
+        assert len(prompts_seen) == 1
+        assert "auth refactor" in prompts_seen[0]
+        assert "use this label exactly" in prompts_seen[0]
+
+    def test_no_custom_label_uses_placeholder(self, tmp_path: Path) -> None:
+        """Without custom_label the prompt asks the LLM to generate a description."""
+        from nagori.daemon import _summarize
+
+        project = tmp_path / "proj"
+        project.mkdir()
+        item = {**self._item(), "project": str(project)}
+
+        valid_content = "# Nagori — Short-Term Memory\n**Session:** abc-123 | **Ended:** 2026-04-30T10:00:00Z | **Type:** auto | **Label:** some label\n"
+        prompts_seen: list[str] = []
+
+        def capture(cmd, **_kw):
+            prompts_seen.append(cmd[cmd.index("--print") + 1])
+            return self._mock_result(valid_content)
+
+        with mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run", side_effect=capture), \
+             mock.patch("nagori.registry.mark_summarizing"), \
+             mock.patch("nagori.registry.unmark_summarizing"), \
+             mock.patch("nagori.sync.is_sync_active", return_value=False):
+            _summarize(project, item)
+
+        assert "<3-5 word description>" in prompts_seen[0]
+        assert "use this label exactly" not in prompts_seen[0]
+
+
+class TestTranscriptSizeCheck:
+    def _item(self, transcript_path: str = "") -> dict:
+        return {
+            "session_id": "abc-123",
+            "transcript_path": transcript_path,
+            "tool": "claude-code",
+            "ended_at": "2026-04-23T10:00:00Z",
+            "retry_count": 0,
+        }
+
+    def test_disabled_when_min_is_zero(self, tmp_path: Path) -> None:
+        """min_transcript_size_bytes=0 (default) never skips."""
+        from nagori.daemon import _is_transcript_too_small
+
+        small = tmp_path / "small.jsonl"
+        small.write_text("x")  # 1 byte
+        with mock.patch("nagori.utils.load_global_config", return_value={}):
+            assert _is_transcript_too_small(self._item(str(small))) is False
+
+    def test_skips_when_transcript_below_threshold(self, tmp_path: Path) -> None:
+        from nagori.daemon import _is_transcript_too_small
+
+        small = tmp_path / "small.jsonl"
+        small.write_bytes(b"x" * 100)
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}):
+            assert _is_transcript_too_small(self._item(str(small))) is True
+
+    def test_passes_when_transcript_at_or_above_threshold(self, tmp_path: Path) -> None:
+        from nagori.daemon import _is_transcript_too_small
+
+        big = tmp_path / "big.jsonl"
+        big.write_bytes(b"x" * 5000)
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}):
+            assert _is_transcript_too_small(self._item(str(big))) is False
+
+    def test_no_skip_when_transcript_path_empty(self) -> None:
+        """OpenCode sessions have no transcript_path — never skipped by size."""
+        from nagori.daemon import _is_transcript_too_small
+
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}):
+            assert _is_transcript_too_small(self._item("")) is False
+
+    def test_no_skip_when_transcript_missing(self, tmp_path: Path) -> None:
+        """If the file doesn't exist (e.g. already cleaned up), don't skip."""
+        from nagori.daemon import _is_transcript_too_small
+
+        missing = tmp_path / "gone.jsonl"
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}):
+            assert _is_transcript_too_small(self._item(str(missing))) is False
+
+    def test_opencode_skips_when_message_data_below_threshold(self) -> None:
+        """OpenCode sessions use SQLite message size instead of a file."""
+        from nagori.daemon import _is_transcript_too_small
+
+        item = {
+            "session_id": "oc-sess",
+            "transcript_path": "",
+            "tool": "opencode",
+        }
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}), \
+             mock.patch("nagori.hook_opencode._get_opencode_message_size", return_value=200):
+            assert _is_transcript_too_small(item) is True
+
+    def test_opencode_passes_when_message_data_above_threshold(self) -> None:
+        from nagori.daemon import _is_transcript_too_small
+
+        item = {
+            "session_id": "oc-sess",
+            "transcript_path": "",
+            "tool": "opencode",
+        }
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}), \
+             mock.patch("nagori.hook_opencode._get_opencode_message_size", return_value=50000):
+            assert _is_transcript_too_small(item) is False
+
+    def test_opencode_no_skip_when_db_unavailable(self) -> None:
+        """If SQLite is unavailable, don't skip — let summarization attempt it."""
+        from nagori.daemon import _is_transcript_too_small
+
+        item = {
+            "session_id": "oc-sess",
+            "transcript_path": "",
+            "tool": "opencode",
+        }
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}), \
+             mock.patch("nagori.hook_opencode._get_opencode_message_size", return_value=None):
+            assert _is_transcript_too_small(item) is False
+
+    def test_summarize_skips_small_transcript(self, tmp_path: Path) -> None:
+        """_summarize returns early without calling the LLM when transcript is too small."""
+        from nagori.daemon import _summarize
+
+        project = tmp_path / "proj"
+        project.mkdir()
+        small = tmp_path / "small.jsonl"
+        small.write_bytes(b"x" * 100)
+
+        item = {**self._item(str(small)), "project": str(project)}
+        with mock.patch("nagori.utils.load_global_config", return_value={"min_transcript_size_bytes": 5000}), \
+             mock.patch("nagori.registry.mark_summarizing") as mock_mark, \
+             mock.patch("nagori.daemon._get_claude_bin", return_value="claude"), \
+             mock.patch("subprocess.run") as mock_run:
+            _summarize(project, item)
+
+        # LLM must NOT have been called
+        mock_run.assert_not_called()
+        # mark_summarizing must NOT have been called (we return before it)
+        mock_mark.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -68,12 +68,36 @@ export default async ({ $ }: { $: any }) => ({
     }
   },
 
-  "chat.message": async () => {
+  // chat.message: inject the nagori handoff notice as a synthetic message part
+  // (once per session via session_id marking in inject-context).
+  // Synthetic parts reach the model as conversation context — the model will
+  // surface the notice in its response without it appearing raw in the TUI.
+  // Works on all platforms including SSH — no OS-specific notification needed.
+  // Note: .text() captures stdout without echoing — .quiet() is not supported
+  // in OpenCode's bun $ and causes silent failure.
+  "chat.message": async (
+    input: { sessionID?: string; messageID?: string },
+    output: { parts: any[] }
+  ) => {
     try {
-      const payload = JSON.stringify({ cwd: process.cwd() })
-      await $`echo ${payload} | nagori inject-context`
+      const sessionId = input.sessionID || ""
+      const messageId = input.messageID || ""
+      const payload = JSON.stringify({ cwd: process.cwd(), session_id: sessionId })
+      const raw: string = (await $`echo ${payload} | nagori inject-context 2>/dev/null`.text()).trim()
+      if (!raw || !messageId) return
+      const data = JSON.parse(raw)
+      const notice: string = data?.systemMessage ?? ""
+      if (notice) {
+        output.parts.unshift({
+          messageID: messageId,
+          sessionID: sessionId,
+          type: "text",
+          synthetic: true,
+          text: `[nagori] ${notice}`,
+        })
+      }
     } catch (_e) {
-      // Non-fatal
+      // Non-fatal — nagori injection failure must not affect OpenCode
     }
   },
 })

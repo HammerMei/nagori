@@ -25,12 +25,14 @@ def _make_session(
     label: str = "test label",
     ended_at: str = "2026-04-19T10:00:00Z",
     capture_type: str = "auto",
+    significant: str | None = None,  # "yes", "no", or None (field absent)
 ) -> Path:
     archive_dir.mkdir(parents=True, exist_ok=True)
+    sig_field = f" | **Significant:** {significant}" if significant is not None else ""
     content = (
         f"# Nagori — Short-Term Memory\n"
         f"**Session:** {session_id} | **Ended:** {ended_at} | "
-        f"**Type:** {capture_type} | **Label:** {label}\n\n"
+        f"**Type:** {capture_type} | **Label:** {label}{sig_field}\n\n"
         f"---\n\n## Recent Conversation\n- Did some work\n\n## Next Steps\n- Continue\n"
     )
     path = archive_dir / filename
@@ -96,6 +98,36 @@ class TestListSessions:
         _make_session(archive_dir, "s1.md", capture_type="on-demand")
         entries = list_sessions(project)
         assert entries[0].capture_type == "on-demand"
+
+    def test_significant_yes_parsed(self, project: Path, archive_dir: Path) -> None:
+        _make_session(archive_dir, "s1.md", significant="yes")
+        entries = list_sessions(project)
+        assert entries[0].significant is True
+
+    def test_significant_no_parsed(self, project: Path, archive_dir: Path) -> None:
+        _make_session(archive_dir, "s1.md", significant="no")
+        # trivial sessions are hidden by default
+        entries = list_sessions(project)
+        assert entries == []
+
+    def test_significant_no_visible_with_include_trivial(self, project: Path, archive_dir: Path) -> None:
+        _make_session(archive_dir, "s1.md", significant="no")
+        entries = list_sessions(project, include_trivial=True)
+        assert len(entries) == 1
+        assert entries[0].significant is False
+
+    def test_significant_absent_shown_by_default(self, project: Path, archive_dir: Path) -> None:
+        """Old sessions without the Significant field are shown by default (backward compat)."""
+        _make_session(archive_dir, "s1.md")  # no significant= field
+        entries = list_sessions(project)
+        assert len(entries) == 1
+        assert entries[0].significant is None
+
+    def test_file_size_bytes_populated(self, project: Path, archive_dir: Path) -> None:
+        path = _make_session(archive_dir, "s1.md")
+        entries = list_sessions(project)
+        assert entries[0].file_size_bytes == path.stat().st_size
+        assert entries[0].file_size_bytes > 0
 
     def test_project_id_sets_field(self, project: Path, archive_dir: Path) -> None:
         """When project_id is given, entries have project_id set."""
@@ -247,3 +279,28 @@ class TestFormatList:
         entries = list_sessions(project)
         out = format_list(entries, project)
         assert "Current handoff: my label" in out
+
+    def test_shows_file_size(self, project: Path, archive_dir: Path) -> None:
+        _make_session(archive_dir, "s1.md")
+        entries = list_sessions(project)
+        out = format_list(entries, project)
+        # Size should appear in the capture_info field (e.g. "auto, 150B" or "auto, 1.2KB")
+        assert "auto," in out  # comma separates type from size
+
+    def test_trivial_tag_shown_for_significant_false(self, project: Path, archive_dir: Path) -> None:
+        _make_session(archive_dir, "s1.md", significant="no")
+        entries = list_sessions(project, include_trivial=True)
+        out = format_list(entries, project)
+        assert "[trivial]" in out
+
+    def test_no_trivial_tag_for_significant_yes(self, project: Path, archive_dir: Path) -> None:
+        _make_session(archive_dir, "s1.md", significant="yes")
+        entries = list_sessions(project)
+        out = format_list(entries, project)
+        assert "[trivial]" not in out
+
+    def test_no_trivial_tag_for_absent_significant(self, project: Path, archive_dir: Path) -> None:
+        _make_session(archive_dir, "s1.md")  # no Significant field
+        entries = list_sessions(project)
+        out = format_list(entries, project)
+        assert "[trivial]" not in out

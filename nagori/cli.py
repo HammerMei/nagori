@@ -57,6 +57,68 @@ def cmd_skip_session(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_help(args: argparse.Namespace) -> int:
+    print("""\
+nagori — short-term memory for agent sessions
+
+SESSION MANAGEMENT
+  nagori status                      Show active session info for current project
+  nagori name-session <label>        Set a custom label (used in summarization)
+  nagori skip-session                Skip auto-summarization for this session
+  nagori capture-session             Re-enable auto-summarization for this session
+
+BROWSING SESSIONS
+  nagori list                        List recent sessions (significant only)
+  nagori list --include-trivial      Include trivial sessions
+  nagori list --all                  List sessions across all projects
+  nagori load                        Show current handoff (SHORT_TERM.md)
+  nagori load <n|id|label>           Load a specific session by index, ID, or label
+  nagori search <terms>              Search session archives by keyword
+
+DAEMON
+  nagori daemon start                Start background daemon
+  nagori daemon stop                 Stop daemon
+  nagori daemon restart              Restart daemon
+  nagori daemon status               Show daemon status
+
+SYNC
+  nagori sync setup --remote <url>   Initialize git-based cross-machine sync
+  nagori sync clone --remote <url>   Clone sessions from remote on a new machine
+  nagori sync enable / disable       Toggle sync
+  nagori sync status                 Show sync config and recent failures
+
+CONFIG  (~/.nagori/config.json)
+  claude_summarization_model         Model for Claude Code summarization (default: haiku)
+  opencode_summarization_model       Model for OpenCode summarization (default: none)
+  min_transcript_size_bytes          Skip summarization below this size (default: 0 = off)
+  dlq_ttl_days                       Days to keep failed summaries in DLQ (default: 7)
+
+Run `nagori <command> --help` for full flag details.
+""")
+    return 0
+
+
+def cmd_name_session(args: argparse.Namespace) -> int:
+    from nagori.registry import set_custom_label
+
+    cwd = Path(args.cwd).resolve()
+    project = _find_project(cwd)
+    label = " ".join(args.label).strip()
+    if not label:
+        print("Label cannot be empty.", file=sys.stderr)
+        return 1
+    session_id = set_custom_label(project, cwd, label)
+    if session_id is None:
+        print(
+            f"No active session found for {cwd}. "
+            "Is nagori watching this project?",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Label set to \"{label}\" for session {session_id}")
+    return 0
+
+
 def cmd_capture_session(args: argparse.Namespace) -> int:
     from nagori.registry import set_skip_capture
 
@@ -246,12 +308,14 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
     project = _find_project(cwd)
     all_projects = getattr(args, "all_projects", False)
     project_id = getattr(args, "project_id", None)
+    include_trivial = getattr(args, "include_trivial", False)
 
     entries = list_sessions(
         project,
         limit=args.limit,
         all_projects=all_projects,
         project_id=project_id,
+        include_trivial=include_trivial,
     )
     print(format_list(entries, project, show_project=all_projects or bool(project_id)))
     return 0
@@ -501,6 +565,12 @@ def main() -> None:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    # help — user-facing cheat sheet
+    subparsers.add_parser(
+        "help",
+        help="Show a summary of user-facing commands",
+    ).set_defaults(func=cmd_help)
+
     # skip-session
     p_skip = subparsers.add_parser(
         "skip-session",
@@ -512,6 +582,23 @@ def main() -> None:
         help="Project working directory (default: current dir)",
     )
     p_skip.set_defaults(func=cmd_skip_session)
+
+    # name-session
+    p_name = subparsers.add_parser(
+        "name-session",
+        help="Set a custom label for the current session (used in summarization)",
+    )
+    p_name.add_argument(
+        "--cwd",
+        default=".",
+        help="Project working directory (default: current dir)",
+    )
+    p_name.add_argument(
+        "label",
+        nargs="+",
+        help="Label to use (no quotes needed: nagori name-session my cool session)",
+    )
+    p_name.set_defaults(func=cmd_name_session)
 
     # capture-session
     p_capture = subparsers.add_parser(
@@ -608,6 +695,12 @@ def main() -> None:
             dest="project_id",
             metavar="PROJECT_ID",
             help="List sessions for a specific project ID",
+        )
+        p_list.add_argument(
+            "--include-trivial",
+            action="store_true",
+            dest="include_trivial",
+            help="Include sessions marked as not significant (hidden by default)",
         )
         p_list.set_defaults(func=cmd_list_sessions)
 

@@ -473,7 +473,7 @@ def _already_pending(data: dict, session_id: str) -> bool:
 
 
 def _to_pending(entry: dict) -> dict:
-    return {
+    pending: dict = {
         "session_id": entry["session_id"],
         "transcript_path": entry.get("transcript_path", ""),
         "project": entry.get("project", ""),
@@ -481,3 +481,35 @@ def _to_pending(entry: dict) -> dict:
         "ended_at": entry.get("ended_at", _now_iso()),
         "retry_count": 0,
     }
+    if entry.get("custom_label"):
+        pending["custom_label"] = entry["custom_label"]
+    return pending
+
+
+def set_custom_label(project: Path | str, cwd: Path | str, label: str) -> str | None:
+    """
+    Set a custom label on the active entry for the given cwd.
+
+    The label is carried into the pending_summary item and passed to the
+    LLM summarization prompt, overriding the auto-generated label.
+    Returns the session_id of the affected entry, or None if no entry found.
+
+    Used by `nagori name-session --cwd <dir> <label>`.
+    """
+    cwd_str = str(Path(cwd).resolve())
+
+    with _registry_lock(project):
+        data = read(project)
+        matches = [
+            (k, v)
+            for k, v in data["active"].items()
+            if str(Path(v.get("project", "")).resolve()) == cwd_str
+        ]
+        if not matches:
+            return None
+
+        matches.sort(key=lambda kv: kv[1].get("started_at", ""), reverse=True)
+        key, entry = matches[0]
+        entry["custom_label"] = label.strip()
+        _write_atomic(project, data)
+        return entry.get("session_id")

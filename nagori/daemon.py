@@ -29,36 +29,46 @@ PROJECTS_INDEX = Path.home() / ".nagori" / "projects.json"
 POLL_INTERVAL_S = 30
 MAX_RETRIES = 3
 
-# --- NAGORI_PROMPT (embedded inline per spec §4.3 — because --bare skips CLAUDE.md) ---
+# --- NAGORI_PROMPT (embedded inline per spec §4.3) ---
 
 NAGORI_PROMPT = """\
 Output a handoff summary in the EXACT format below — nothing else, no preamble, no closing remarks.
 Your entire response will be saved verbatim as ~/.nagori/sessions/<project-id>/SHORT_TERM.md.
 
 # Nagori — Short-Term Memory
-**Session:** {session_id} | **Ended:** {ended_at} | **Type:** auto | **Label:** <3-5 word description>
+**Session:** {session_id} | **Ended:** {ended_at} | **Type:** auto | **Label:** {label} | **Significant:** <yes or no>
 
 ---
 
 ## Recent Conversation
-<3-5 bullets of key decisions, findings, or context from the most recent work>
+<3-5 bullets of key decisions, findings, or context from this session>
 
 ---
 
 ## Tools Used
-<key tool invocations, one per line, e.g. "[Edit] src/auth/callback.ts">
+<key tool invocations, one per line, e.g. "[Edit] src/auth/callback.ts"; write "None" for non-coding sessions>
 
 ---
 
 ## Git Changes
-<output of: git -C {project_dir} diff HEAD --stat — if nothing, write "No uncommitted changes.">
+<output of: git -C {project_dir} diff HEAD --stat — if nothing, write "No uncommitted changes."; write "N/A" for non-coding sessions>
 
 ---
 
 ## Next Steps
-<what needs to happen next to continue this work; be specific>
+<what needs to happen next to continue this work; write "None" if this was a casual or social session>
 
 Important: output ONLY the markdown above. Do not add any text before or after it.
+
+=== Significance Guidance ===
+Set **Significant:** to "yes" if ANY of the following occurred during this session:
+- Meaningful code changes, architecture decisions, or bugs fixed
+- A specific commitment or promise was made by any participant
+- A new person joined or was introduced to the conversation
+- An important discovery, plan, milestone, or insight was reached
+- Any event a future reader would want to recall (e.g., a guest made a promise, a key agreement was reached)
+Set to "no" for routine check-ins, brief greetings with no real decisions, or trivial exchanges.
+This applies to ALL session types — coding work, social chat, ACG/roleplay, and mixed conversations.
 """
 
 
@@ -365,6 +375,50 @@ def _is_dead(pid: int, tool: str) -> bool:
 # --- Summarization -----------------------------------------------------------
 
 
+def _is_transcript_too_small(item: dict) -> bool:
+    """
+    Return True if the session content is below the configured minimum size.
+
+    - Claude Code: checks the JSONL transcript file size on disk.
+    - OpenCode: queries SUM(LENGTH(data)) across message rows in SQLite —
+      no local file needed.
+
+    Returns False (don't skip) when the threshold is 0/unset, the size
+    cannot be determined, or the tool is unrecognised.
+
+    Config key: min_transcript_size_bytes (default: 0 = disabled)
+    """
+    from nagori.utils import load_global_config
+
+    cfg = load_global_config()
+    min_bytes = int(cfg.get("min_transcript_size_bytes", 0))
+    if min_bytes <= 0:
+        return False
+
+    tool = item.get("tool", "claude-code")
+
+    if tool == "opencode":
+        session_id = item.get("session_id", "")
+        if not session_id:
+            return False
+        from nagori.hook_opencode import _get_opencode_message_size
+        size = _get_opencode_message_size(session_id)
+        if size is None:
+            return False  # DB unavailable — don't skip
+        return size < min_bytes
+
+    # Claude Code (and any other tool with a transcript file)
+    transcript = item.get("transcript_path", "")
+    if not transcript:
+        return False
+
+    try:
+        size = Path(transcript).stat().st_size
+        return size < min_bytes
+    except OSError:
+        return False  # Can't stat — don't skip; let summarization attempt it
+
+
 def _summarize(project: Path, item: dict) -> None:
     """
     Summarize a dead session via the LLM resume pattern (Spec §4.3).
@@ -378,6 +432,24 @@ def _summarize(project: Path, item: dict) -> None:
     tool = item.get("tool", "claude-code")
     ended_at = item.get("ended_at", "unknown")
 
+    # Skip summarization if transcript is below the configured minimum size.
+    # Avoids spending tokens on sessions that were opened and immediately closed.
+    if _is_transcript_too_small(item):
+        logger.info(
+            "skipping summarization for session %s (transcript below min_transcript_size_bytes)",
+            session_id,
+        )
+        return
+
+    # Resolve the label for the prompt.
+    # If the user named the session, instruct the LLM to use that label verbatim.
+    # Otherwise, ask the LLM to generate a 3-5 word description.
+    custom_label = item.get("custom_label", "").strip()
+    if custom_label:
+        label = f"{custom_label} (use this label exactly — do not change it)"
+    else:
+        label = "<3-5 word description>"
+
     # str.format() substitutes values in a single pass — it does NOT re-parse
     # the substituted text for more format specs, so braces inside session_id,
     # ended_at, or the project path are passed through literally without error.
@@ -385,6 +457,7 @@ def _summarize(project: Path, item: dict) -> None:
         session_id=session_id,
         ended_at=ended_at,
         project_dir=str(project),
+        label=label,
     )
 
     from nagori.registry import mark_summarizing, unmark_summarizing
@@ -527,13 +600,17 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
             resume_cwd,
         )
 
+    from nagori.utils import load_global_config
+    cfg = load_global_config()
+    model = cfg.get("claude_summarization_model", "haiku")
+
     cmd = [
         claude_bin,
         "--resume", session_id,
         "--print", prompt,
         "--permission-mode", "bypassPermissions",
         "--no-session-persistence",
-        "--model", "haiku",
+        "--model", model,
         "--max-budget-usd", "0.30",
     ]
     # Note: --bare is NOT used here — it would block OAuth authentication.
@@ -588,14 +665,16 @@ def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
         if not session_id:
             raise RuntimeError(f"Could not find OpenCode session for {project}")
 
-    cmd = [
-        "opencode",
-        "run",
-        "--session", session_id,
-        prompt,
-    ]
+    from nagori.utils import load_global_config
+    cfg = load_global_config()
+    model = cfg.get("opencode_summarization_model")
 
-    logger.info("summarizing opencode session %s project=%s", session_id, project)
+    cmd = ["opencode", "run", "--session", session_id]
+    if model:
+        cmd += ["--model", model]
+    cmd.append(prompt)
+
+    logger.info("summarizing opencode session %s project=%s model=%s", session_id, project, model or "default")
     result = subprocess.run(
         cmd,
         cwd=str(project),
@@ -672,19 +751,17 @@ def _lookup_opencode_session(project_dir: str) -> str | None:
     Spec §4.4 / §4.3: SELECT id FROM session WHERE directory = ? ORDER BY time_updated DESC LIMIT 1
     """
     import sqlite3
-    import platform
 
-    if platform.system() == "Darwin":
-        db_path = Path.home() / "Library" / "Application Support" / "opencode" / "opencode.db"
-    else:
-        db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+    from nagori.hook_opencode import _opencode_db_path
+
+    db_path = _opencode_db_path()
 
     if not db_path.exists():
         logger.warning("OpenCode SQLite not found at %s", db_path)
         return None
 
     try:
-        with sqlite3.connect(db_path, timeout=5) as conn:
+        with sqlite3.connect(str(db_path), timeout=5) as conn:
             cursor = conn.execute(
                 "SELECT id FROM session WHERE directory = ? ORDER BY time_updated DESC LIMIT 1",
                 (project_dir,),

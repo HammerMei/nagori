@@ -196,6 +196,45 @@ class TestSetSkipCapture:
         assert result is None
 
 
+class TestSetCustomLabel:
+    def test_sets_label(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        from nagori.registry import set_custom_label
+        session_id = set_custom_label(project, project, "my cool feature")
+        assert session_id == "s1"
+        data = read(project)
+        assert data["active"]["1000"]["custom_label"] == "my cool feature"
+
+    def test_strips_whitespace(self, project: Path) -> None:
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        from nagori.registry import set_custom_label
+        set_custom_label(project, project, "  trimmed label  ")
+        data = read(project)
+        assert data["active"]["1000"]["custom_label"] == "trimmed label"
+
+    def test_returns_none_when_no_entry(self, project: Path) -> None:
+        from nagori.registry import set_custom_label
+        assert set_custom_label(project, project, "label") is None
+
+    def test_custom_label_carried_into_pending(self, project: Path) -> None:
+        """custom_label must survive the active → pending_summary transition."""
+        from nagori.registry import set_custom_label
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        set_custom_label(project, project, "my session name")
+        mark_dead(project, 1000)
+        data = read(project)
+        pending = data["pending_summary"]
+        assert len(pending) == 1
+        assert pending[0]["custom_label"] == "my session name"
+
+    def test_pending_without_label_has_no_custom_label_key(self, project: Path) -> None:
+        """Sessions without a custom label produce pending items without the key."""
+        upsert_active(project, pid=1000, session_id="s1", transcript_path="/t/s1.jsonl")
+        mark_dead(project, 1000)
+        data = read(project)
+        assert "custom_label" not in data["pending_summary"][0]
+
+
 class TestMarkSummarizing:
     def test_prevents_upsert_while_summarizing(self, project: Path) -> None:
         mark_summarizing(project, "s1")

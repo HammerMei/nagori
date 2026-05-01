@@ -26,12 +26,24 @@ logger = logging.getLogger(__name__)
 
 
 def _opencode_db_path() -> Path:
-    """Return the platform-appropriate path to OpenCode's SQLite database."""
+    """Return the path to OpenCode's SQLite database.
+
+    OpenCode may use either the platform-native path (macOS Library) or the
+    XDG path (~/.local/share) depending on installation.  Check both and
+    return whichever exists; fall back to the platform default if neither does.
+    """
+    candidates: list[Path] = []
     if platform.system() == "Darwin":
-        return (
+        candidates.append(
             Path.home() / "Library" / "Application Support" / "opencode" / "opencode.db"
         )
-    return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+    candidates.append(Path.home() / ".local" / "share" / "opencode" / "opencode.db")
+
+    for path in candidates:
+        if path.exists():
+            return path
+    # Neither exists — return first candidate so the caller emits a useful warning
+    return candidates[0]
 
 
 def _get_session_directory(session_id: str) -> str | None:
@@ -55,6 +67,30 @@ def _get_session_directory(session_id: str) -> str | None:
             return row[0] if row else None
     except sqlite3.Error as exc:
         logger.error("OpenCode SQLite lookup failed: %s", exc)
+        return None
+
+
+def _get_opencode_message_size(session_id: str) -> int | None:
+    """
+    Return the total byte count of all message data for an OpenCode session.
+
+    Queries SUM(LENGTH(data)) from the message table so we can compare against
+    min_transcript_size_bytes without needing a local JSONL file.
+    Returns None when the DB is unavailable or the session has no messages.
+    """
+    db_path = _opencode_db_path()
+    if not db_path.exists():
+        return None
+    try:
+        with sqlite3.connect(str(db_path), timeout=5) as conn:
+            cursor = conn.execute(
+                "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM message WHERE session_id = ?",
+                (session_id,),
+            )
+            row = cursor.fetchone()
+            return int(row[0]) if row is not None else None
+    except sqlite3.Error as exc:
+        logger.debug("OpenCode message size query failed: %s", exc)
         return None
 
 
