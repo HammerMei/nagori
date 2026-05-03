@@ -231,14 +231,18 @@ _LOCAL_BIN_WRAPPER = Path.home() / ".local" / "bin" / "nagori"
 def _install_local_bin_wrapper() -> None:
     """Write ~/.local/bin/nagori wrapper so hooks find the command reliably.
 
-    pip install creates the entry point in the active Python's bin dir (e.g.
-    ~/.pyenv/versions/X.Y.Z/bin/nagori).  Hook subshells (/bin/sh) may not
-    have pyenv shims on PATH, so we write a thin wrapper that always uses the
-    same interpreter that ran install.py — no pyenv dependency at call time.
+    Hook subshells (/bin/sh) may not have pyenv shims or Homebrew Python on
+    PATH.  This wrapper hardcodes both the interpreter path and the nagori
+    source directory (via PYTHONPATH) so it works regardless of whether
+    'pip install -e .' succeeded — Homebrew Python often blocks or misdirects
+    editable installs without --break-system-packages.
     """
+    nagori_src = str(Path(__file__).resolve().parent)
     _LOCAL_BIN_WRAPPER.parent.mkdir(parents=True, exist_ok=True)
     _LOCAL_BIN_WRAPPER.write_text(
-        f'#!/bin/sh\nexec "{sys.executable}" -m nagori.cli "$@"\n'
+        f'#!/bin/sh\n'
+        f'export PYTHONPATH="{nagori_src}${{PYTHONPATH:+:$PYTHONPATH}}"\n'
+        f'exec "{sys.executable}" -m nagori.cli "$@"\n'
     )
     _LOCAL_BIN_WRAPPER.chmod(0o755)
 
