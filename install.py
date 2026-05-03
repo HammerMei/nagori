@@ -152,6 +152,7 @@ def install(project: Path | None = None, scope: str = "global") -> int:
         ("pip install", _pip_install),
         ("nagori home", _ensure_nagori_home),
         ("global config", _write_default_config),
+        ("local bin", _install_local_bin_wrapper),
         ("hooks", lambda: _add_hooks_to_settings(settings_path)),
         ("opencode plugin", _install_opencode_plugin),
         ("daemon", _install_daemon),
@@ -189,6 +190,7 @@ def uninstall(project: Path | None = None, scope: str = "global") -> int:
         ("hooks", lambda: _remove_hooks_from_settings(settings_path)),
         ("opencode plugin", _uninstall_opencode_plugin),
         ("skills", lambda: _uninstall_skills(skills_dst)),
+        ("local bin", _uninstall_local_bin_wrapper),
     ]
 
     if effective_project:
@@ -221,6 +223,37 @@ def _pip_install() -> None:
         [sys.executable, "-m", "pip", "install", "-e", str(here), "-q"],
         check=True,
     )
+
+
+_LOCAL_BIN_WRAPPER = Path.home() / ".local" / "bin" / "nagori"
+
+
+def _install_local_bin_wrapper() -> None:
+    """Write ~/.local/bin/nagori wrapper so hooks find the command reliably.
+
+    pip install creates the entry point in the active Python's bin dir (e.g.
+    ~/.pyenv/versions/X.Y.Z/bin/nagori).  Hook subshells (/bin/sh) may not
+    have pyenv shims on PATH, so we write a thin wrapper that always uses the
+    same interpreter that ran install.py — no pyenv dependency at call time.
+    """
+    _LOCAL_BIN_WRAPPER.parent.mkdir(parents=True, exist_ok=True)
+    _LOCAL_BIN_WRAPPER.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -m nagori.cli "$@"\n'
+    )
+    _LOCAL_BIN_WRAPPER.chmod(0o755)
+
+
+def _uninstall_local_bin_wrapper() -> None:
+    """Remove ~/.local/bin/nagori wrapper if it was written by us."""
+    if _LOCAL_BIN_WRAPPER.exists() and not _LOCAL_BIN_WRAPPER.is_symlink():
+        # Only remove if it's a plain file (our wrapper), not a symlink managed
+        # by something else (e.g. pipx).
+        try:
+            content = _LOCAL_BIN_WRAPPER.read_text()
+        except OSError:
+            return
+        if "nagori.cli" in content:
+            _LOCAL_BIN_WRAPPER.unlink()
 
 
 def _ensure_nagori_home() -> None:
