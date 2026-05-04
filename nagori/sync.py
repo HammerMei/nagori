@@ -162,6 +162,7 @@ def _git(args: list[str], cwd: Path) -> str:
         ["git"] + args,
         cwd=cwd,
         capture_output=True,
+        stdin=subprocess.DEVNULL,
         text=True,
         timeout=30,
     )

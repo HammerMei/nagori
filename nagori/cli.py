@@ -157,7 +157,13 @@ def cmd_inject_hook(args: argparse.Namespace) -> int:
     from nagori.hook_inject import run_inject_hook
 
     try:
-        payload = json.load(sys.stdin)
+        # Use readline() instead of json.load(sys.stdin) so we stop reading at
+        # the first newline rather than waiting for EOF.  Some harnesses (e.g.
+        # OpenClaude) keep stdin open when requestPrompt is configured, which
+        # causes json.load() to block indefinitely.  The hook protocol sends
+        # exactly one JSON line followed by '\n', so readline() is sufficient.
+        line = sys.stdin.readline()
+        payload = json.loads(line)
     except json.JSONDecodeError as exc:
         logger.error("Failed to parse inject hook stdin: %s", exc)
         return 1
