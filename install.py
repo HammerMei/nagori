@@ -59,6 +59,15 @@ OPENCODE_PLUGIN_CONTENT = """\
 export default async ({ $ }: { $: any }) => ({
   event: async ({ event }: { event: { type: string; properties: Record<string, string> } }) => {
     if (event.type === "session.idle") {
+      // Skip PID-based monitoring for `opencode serve` mode.
+      // In serve mode, process.pid is the shared server process PID — all sessions
+      // would be registered under the same PID.  When the server restarts, nagori
+      // would detect every session as dead simultaneously and trigger a summarization
+      // surge that can exhaust the token budget in one burst.  Serve sessions have
+      // no meaningful per-session death event, so we skip registration entirely.
+      const isServeMode = process.argv.some((arg: string) => arg === "serve")
+      if (isServeMode) return
+
       const { sessionID } = event.properties
       try {
         await $`nagori oc-register --session-id ${sessionID} --pid ${process.pid}`
