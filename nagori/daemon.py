@@ -383,15 +383,16 @@ def _is_transcript_too_small(item: dict) -> bool:
     - OpenCode: queries SUM(LENGTH(data)) across message rows in SQLite —
       no local file needed.
 
-    Returns False (don't skip) when the threshold is 0/unset, the size
-    cannot be determined, or the tool is unrecognised.
+    Returns False (don't skip) when the size cannot be determined or the
+    tool is unrecognised.
 
-    Config key: min_transcript_size_bytes (default: 0 = disabled)
+    Config key: min_transcript_size_bytes (default: 500)
+    Set to 0 to disable the check entirely.
     """
     from nagori.utils import load_global_config
 
     cfg = load_global_config()
-    min_bytes = int(cfg.get("min_transcript_size_bytes", 0))
+    min_bytes = int(cfg.get("min_transcript_size_bytes", 500))
     if min_bytes <= 0:
         return False
 
