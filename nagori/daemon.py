@@ -26,8 +26,9 @@ logger = logging.getLogger(__name__)
 DAEMON_PID_FILE = Path.home() / ".nagori" / "daemon.pid"
 PROJECTS_INDEX = Path.home() / ".nagori" / "projects.json"
 
-POLL_INTERVAL_S = 30
-MAX_RETRIES = 3
+_DEFAULT_POLL_INTERVAL_S = 30
+_DEFAULT_MAX_RETRIES = 1
+_DEFAULT_TIMEOUT_S = 120
 
 # --- NAGORI_PROMPT (embedded inline per spec §4.3) ---
 
@@ -213,7 +214,9 @@ def _daemon_loop() -> None:
         cycle += 1
         if cycle % _HEARTBEAT_EVERY == 0:
             logger.info("nagori daemon heartbeat (pid=%d, cycle=%d)", os.getpid(), cycle)
-        time.sleep(POLL_INTERVAL_S)
+        from nagori.utils import load_global_config
+        poll_interval = int(load_global_config().get("poll_interval_seconds", _DEFAULT_POLL_INTERVAL_S))
+        time.sleep(poll_interval)
 
 
 def _poll_all_projects() -> None:
@@ -424,10 +427,13 @@ def _summarize(project: Path, item: dict) -> None:
     """
     Summarize a dead session via the LLM resume pattern (Spec §4.3).
 
-    Retries up to MAX_RETRIES times.  On final failure, moves to DLQ.
+    Retries up to summarization_max_retries times (config, default 1).
+    On final failure, moves to DLQ.
     """
     from nagori.registry import move_to_failed
+    from nagori.utils import load_global_config
 
+    max_retries = int(load_global_config().get("summarization_max_retries", _DEFAULT_MAX_RETRIES))
     retry_count = item.get("retry_count", 0)
     session_id = item.get("session_id", "unknown")
     tool = item.get("tool", "claude-code")
@@ -497,7 +503,7 @@ def _summarize(project: Path, item: dict) -> None:
         retry_count += 1
         item["retry_count"] = retry_count
 
-        if retry_count >= MAX_RETRIES:
+        if retry_count >= max_retries:
             logger.error(
                 "session %s project=%s exceeded max retries — moving to DLQ", session_id, project
             )
@@ -618,13 +624,14 @@ def _summarize_claude_code(project: Path, item: dict, prompt: str) -> None:
     # Recursion prevention: mark_summarizing() in the caller ensures the Stop
     # hook skips re-registration while this session is being summarized.
 
+    timeout_s = int(cfg.get("summarization_timeout_seconds", _DEFAULT_TIMEOUT_S))
     logger.info("summarizing claude-code session %s project=%s", session_id, project)
     result = subprocess.run(
         cmd,
         cwd=str(resume_cwd),
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=timeout_s,
     )
 
     if result.returncode != 0:
@@ -675,13 +682,14 @@ def _summarize_opencode(project: Path, item: dict, prompt: str) -> None:
         cmd += ["--model", model]
     cmd.append(prompt)
 
+    timeout_s = int(cfg.get("summarization_timeout_seconds", _DEFAULT_TIMEOUT_S))
     logger.info("summarizing opencode session %s project=%s model=%s", session_id, project, model or "default")
     result = subprocess.run(
         cmd,
         cwd=str(project),
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=timeout_s,
     )
 
     if result.returncode != 0:
