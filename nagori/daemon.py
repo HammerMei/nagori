@@ -567,7 +567,7 @@ def _resume_cwd(item: dict, fallback: Path) -> Path:
         return fallback
 
     after = transcript[idx + len(projects_marker):]
-    project_key = after.split("/")[0]  # e.g. "-Users-glin-workspace-assistant"
+    project_key = after.split("/")[0]  # e.g. "-Users-alice-workspace-assistant"
 
     if not project_key.startswith("-"):
         return fallback

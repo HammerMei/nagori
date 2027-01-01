@@ -680,23 +680,23 @@ class TestResumeCwd:
         assert result == tmp_path
 
     def test_returns_fallback_when_key_has_no_leading_dash(self, tmp_path: Path) -> None:
-        transcript = f"/Users/glin/.claude/projects/BADKEY/abc.jsonl"
+        transcript = f"/Users/alice/.claude/projects/BADKEY/abc.jsonl"
         result = _resume_cwd(self._item(transcript), tmp_path)
         assert result == tmp_path
 
     def test_derives_correct_cwd_when_dir_exists(self, tmp_path: Path) -> None:
         # Use a path with NO dashes in any component so the reversal is unambiguous.
         # We mock Path.is_dir so we don't need an actual filesystem path.
-        target = Path("/Users/glin/workspace/assistant")  # no dashes in any component
-        key = "-Users-glin-workspace-assistant"
-        transcript = f"/Users/glin/.claude/projects/{key}/session.jsonl"
+        target = Path("/Users/alice/workspace/assistant")  # no dashes in any component
+        key = "-Users-alice-workspace-assistant"
+        transcript = f"/Users/alice/.claude/projects/{key}/session.jsonl"
         with mock.patch.object(Path, "is_dir", lambda self: self == target):
             result = _resume_cwd(self._item(transcript), Path("/fallback"))
         assert result == target
 
     def test_falls_back_when_reversed_dir_missing(self, tmp_path: Path) -> None:
         # Key that reverses to a non-existent path (is_dir returns False for all)
-        transcript = "/Users/glin/.claude/projects/-does-not-exist-at-all/abc.jsonl"
+        transcript = "/Users/alice/.claude/projects/-does-not-exist-at-all/abc.jsonl"
         with mock.patch.object(Path, "is_dir", return_value=False):
             result = _resume_cwd(self._item(transcript), tmp_path)
         assert result == tmp_path
@@ -710,11 +710,11 @@ class TestResumeCwd:
         NOT the nagori fallback.
         """
         # Use clean paths with no dashes so the reversal is unambiguous.
-        assistant_dir = Path("/Users/glin/workspace/assistant")
-        nagori_dir = Path("/Users/glin/workspace/nagori")
+        assistant_dir = Path("/Users/alice/workspace/assistant")
+        nagori_dir = Path("/Users/alice/workspace/nagori")
 
-        key = "-Users-glin-workspace-assistant"
-        transcript = f"/Users/glin/.claude/projects/{key}/3c314a21-abc.jsonl"
+        key = "-Users-alice-workspace-assistant"
+        transcript = f"/Users/alice/.claude/projects/{key}/3c314a21-abc.jsonl"
 
         # Only assistant_dir.is_dir() → True
         with mock.patch.object(Path, "is_dir", lambda self: self == assistant_dir):
