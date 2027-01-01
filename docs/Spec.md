@@ -75,8 +75,8 @@ A lightweight JSON file tracking the active session(s) and any sessions pending 
     "38291": {
       "pid": 38291,
       "session_id": "abc-123",
-      "transcript_path": "/Users/glin/.claude/projects/.../abc-123.jsonl",
-      "project": "/Users/glin/workspace/myproject",
+      "transcript_path": "/Users/alice/.claude/projects/.../abc-123.jsonl",
+      "project": "/Users/alice/workspace/myproject",
       "tool": "claude-code",
       "started_at": "2026-04-19T09:00:00Z",
       "last_seen": "2026-04-19T14:30:00Z"
@@ -84,8 +84,8 @@ A lightweight JSON file tracking the active session(s) and any sessions pending 
     "38305": {
       "pid": 38305,
       "session_id": "def-456",
-      "transcript_path": "/Users/glin/.claude/projects/.../def-456.jsonl",
-      "project": "/Users/glin/workspace/myproject",
+      "transcript_path": "/Users/alice/.claude/projects/.../def-456.jsonl",
+      "project": "/Users/alice/workspace/myproject",
       "tool": "claude-code",
       "started_at": "2026-04-19T10:00:00Z",
       "last_seen": "2026-04-19T14:35:00Z"
@@ -94,7 +94,7 @@ A lightweight JSON file tracking the active session(s) and any sessions pending 
   "pending_summary": [
     {
       "session_id": "xyz-789",
-      "transcript_path": "/Users/glin/.claude/projects/.../xyz-789.jsonl",
+      "transcript_path": "/Users/alice/.claude/projects/.../xyz-789.jsonl",
       "tool": "claude-code",
       "ended_at": "2026-04-19T13:00:00Z"
     }
@@ -122,8 +122,8 @@ Runs after every agent response. Lightweight — no LLM, no extraction, just JSO
 ```json
 {
   "session_id": "abc-123",
-  "transcript_path": "/Users/glin/.claude/projects/.../abc-123.jsonl",
-  "cwd": "/Users/glin/workspace/myproject",
+  "transcript_path": "/Users/alice/.claude/projects/.../abc-123.jsonl",
+  "cwd": "/Users/alice/workspace/myproject",
   "hook_event_name": "Stop"
 }
 ```
@@ -182,8 +182,8 @@ index at `~/.nagori/projects.json`:
 
 ```json
 [
-  "/Users/glin/workspace/myproject",
-  "/Users/glin/workspace/nagori"
+  "/Users/alice/workspace/myproject",
+  "/Users/alice/workspace/nagori"
 ]
 ```
 
@@ -829,7 +829,7 @@ Available as a secondary source if stdin parsing fails.
 project_hash = project_path.replace('/', '-')   # leading / → leading -
 jsonl_path   = ~/.claude/projects/<hash>/<session_id>.jsonl
 ```
-Verified: `/Users/glin/workspace/assistant` → `-Users-glin-workspace-assistant` ✓
+Verified: `/Users/alice/workspace/assistant` → `-Users-alice-workspace-assistant` ✓
 
 This derivation is a backup. Since `transcript_path` is provided directly in the Stop
 hook stdin, path derivation is not needed in normal operation.
@@ -840,7 +840,7 @@ hook stdin, path derivation is not needed in normal operation.
 
 `claude -c` and `claude -r` **reuse the same session_id** and **append to the same JSONL
 file**. Verified by inspecting JSONL files in
-`~/.claude/projects/-Users-glin-workspace-assistant/`:
+`~/.claude/projects/-Users-alice-workspace-assistant/`:
 
 - Session `ff2ad4cd-34f2-4cec-a415-37e7177859b1`: **13 `agent-setting` entries**, all
   with the same `sessionId` — this is a single logical session resumed multiple times.
